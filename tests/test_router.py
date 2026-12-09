@@ -5,12 +5,15 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
 from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
+from muse_connect.media.tts import TTSClient
 from muse_connect.models import (
     ApprovalRequest,
     Attachment,
@@ -581,6 +584,64 @@ async def test_stt_setup_error_and_tts_failure_give_usable_feedback(harness: Har
     await harness.router.handle_inbound(message)
     assert harness.qq.edits[-1][2] == harness.muse.reply_text
     assert any(event.title == "语音合成失败" for event in await harness.store.list_activities())
+
+
+@pytest.mark.parametrize(
+    ("status", "level", "title"),
+    [
+        (401, "error", "TTS 密钥无效或已失效"),
+        (429, "warn", "语音合成失败"),
+    ],
+)
+async def test_tts_provider_failure_records_console_event_and_auth_failure_alert(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, status: int, level: str, title: str
+) -> None:
+    settings = harness.settings
+    settings.tts_provider = "cartesia"
+    settings.tts_api_key = key = "router-cartesia-test-key"
+    settings.tts_voice = "cartesia-voice"
+    settings.tts_default_mode = VoiceMode.ON
+    proxy = ProxyManager(settings)
+
+    def respond(request):
+        assert request.headers["Authorization"] == f"Bearer {key}"
+        return httpx.Response(status, json={"error": key})
+
+    client_kwargs = proxy.httpx_client_kwargs
+    monkeypatch.setattr(
+        proxy,
+        "httpx_client_kwargs",
+        lambda scope, **kwargs: (
+            client_kwargs(scope, **kwargs) | {"transport": httpx.MockTransport(respond)}
+        ),
+    )
+    harness.router.tts = TTSClient(settings, proxy_manager=proxy)
+    react = AsyncMock()
+    monkeypatch.setattr(harness.telegram, "set_reaction", react)
+    queue = harness.store.subscribe_activities()
+    try:
+        await harness.router.handle_inbound(
+            inbound("请语音回复", channel=ChannelType.TELEGRAM, chat_id="20", user_id="20")
+        )
+        (event,) = [e for e in await harness.store.list_activities() if e.kind == "media"]
+        live_events = [queue.get_nowait() for _ in range(queue.qsize())]
+        assert event in live_events
+    finally:
+        harness.store.unsubscribe_activities(queue)
+    assert (event.level, event.title, event.channel) == (level, title, "telegram")
+    assert event.metadata == {"provider": "cartesia", "status_code": status}
+    assert f"HTTP {status}" in event.detail and key not in event.detail
+    reply = harness.telegram.edits[-1][2]
+    if status == 401:
+        assert reply == f"{harness.muse.reply_text}\n\n语音合成：{event.detail}"
+        assert react.await_args.args[2] == "😢"
+    else:
+        assert reply == harness.muse.reply_text
+        assert react.await_args.args[2] == "👍"
+    assert not harness.telegram.sent
+
+    await harness.router.handle_inbound(inbound("/status"))
+    assert "TTS：cartesia · cartesia-voice" in harness.qq.sent[-1].text
 
 
 @pytest.mark.parametrize("with_media", [True, False])

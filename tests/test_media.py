@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -8,9 +10,12 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from aiohttp import ClientResponseError
 
 from muse_connect.config import Settings
 from muse_connect.media import audio, stt, tts
+from muse_connect.models import VoiceMode
+from muse_connect.proxy import ProxyManager, ProxyRequiredError
 
 
 def _settings(tmp_path: Path, **values) -> Settings:
@@ -25,8 +30,14 @@ def _settings(tmp_path: Path, **values) -> Settings:
             "STT_API_KEY": "test-key",
             "STT_MODEL": "test-whisper",
             "STT_LANGUAGE": "zh",
+            "TTS_PROVIDER": "edge",
+            "TTS_API_BASE_URL": "",
+            "TTS_API_KEY": "",
+            "TTS_MODEL": "",
+            "TTS_LANGUAGE": "",
             "TTS_VOICE": "zh-CN-XiaoxiaoNeural",
             "TTS_RATE": "+15%",
+            "TTS_PROXY": "",
             **values,
         },
     )
@@ -41,7 +52,7 @@ def _mock_http(monkeypatch, handler):
             timeout=kwargs["timeout"],
         )
     )
-    monkeypatch.setattr(stt.httpx, "AsyncClient", factory)
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
     return factory
 
 
@@ -321,3 +332,569 @@ async def test_tts_rejects_empty_speech_before_contacting_provider(tmp_path, edg
     with pytest.raises(ValueError, match="No speakable text"):
         await tts.TTSClient(_settings(tmp_path)).synthesize("<https://example.org/>", tmp_path)
     edge_communicate.assert_not_called()
+
+
+def test_tts_keeps_edge_defaults():
+    settings = Settings.model_construct()
+    assert (
+        settings.tts_provider,
+        settings.tts_voice,
+        settings.tts_rate,
+        settings.tts_default_mode,
+    ) == ("edge", "zh-CN-XiaoxiaoNeural", "+0%", VoiceMode.AUTO)
+    assert tuple(tts.TTS_PROVIDERS) == tts.SUPPORTED_TTS_PROVIDERS
+    assert settings.tts_cartesia_version == "2026-08-14"
+    assert tts.TTSClient(settings).is_configured()
+    assert tts.TTSClient(settings).effective_model() == ""
+
+
+async def test_tts_registry_resolves_current_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(tts, "TTS_PROVIDERS", tts.TTS_PROVIDERS.copy())
+
+    @tts.register_tts_provider
+    class TestProvider(tts.TTSProvider):
+        name = "test-provider"
+        label = "Test"
+        default_model = "test-model"
+
+        async def write_audio(self, text, output, *, voice):
+            output.write_bytes(f"{voice}: {text}".encode())
+            return output
+
+    settings = _settings(tmp_path, TTS_PROVIDER=" ")
+    client = tts.TTSClient(settings)
+    assert client.provider_name() == "edge"
+    settings.tts_provider = " TEST-PROVIDER "
+    assert client.is_configured() and client.effective_model() == "test-model"
+    result = await client.synthesize("**Hello**", tmp_path, voice="test-voice")
+    assert result.read_bytes() == b"test-voice: Hello"
+
+
+@pytest.mark.parametrize(
+    ("base", "endpoint", "language", "version"),
+    [
+        ("", "https://api.cartesia.ai/tts/bytes", "", ""),
+        (
+            "https://tts.example/service/",
+            "https://tts.example/service/tts/bytes",
+            " zh ",
+            " fixture-version ",
+        ),
+        ("https://tts.example/tts/bytes", "https://tts.example/tts/bytes", " en ", ""),
+    ],
+)
+async def test_cartesia_sends_bytes_request_and_converts_to_ogg(
+    tmp_path,
+    monkeypatch,
+    base,
+    endpoint,
+    language,
+    version,
+):
+    def respond(request):
+        assert request.method == "POST" and str(request.url) == endpoint
+        assert request.headers["authorization"] == "Bearer test-cartesia-key"
+        assert request.headers["cartesia-version"] == (version.strip() or "2026-08-14")
+        assert request.headers["content-type"] == "application/json"
+        body = {
+            "model_id": "sonic-3.6",
+            "transcript": "你好",
+            "voice": {"mode": "id", "id": "test-voice"},
+            "output_format": {"container": "mp3", "sample_rate": 44100, "bit_rate": 128000},
+        }
+        if language:
+            body["language"] = language.strip()
+        assert json.loads(request.content) == body
+        return httpx.Response(200, content=b"ID3cartesia")
+
+    async def convert(path, fmt):
+        assert path.suffix == ".mp3" and path.read_bytes() == b"ID3cartesia"
+        assert fmt == "ogg"
+        result = path.with_suffix(".ogg")
+        result.write_bytes(b"OggSconverted")
+        return result
+
+    factory = _mock_http(monkeypatch, respond)
+    conversion = AsyncMock(side_effect=convert)
+    monkeypatch.setattr(tts, "convert_audio", conversion)
+    monkeypatch.setattr(tts, "ffmpeg_available", lambda: True)
+    proxy = "http://tts-proxy.example:8080"
+    settings = _settings(
+        tmp_path,
+        TTS_PROVIDER=" CARTESIA ",
+        TTS_API_BASE_URL=base,
+        TTS_API_KEY="test-cartesia-key",
+        TTS_LANGUAGE=language,
+        TTS_CARTESIA_VERSION=version,
+        TTS_PROXY=proxy,
+        MUSE_PROXY="http://default-proxy.example:8080",
+    )
+    manager = ProxyManager(settings)
+    kwargs = Mock(wraps=manager.httpx_client_kwargs)
+    monkeypatch.setattr(manager, "httpx_client_kwargs", kwargs)
+    client = tts.TTSClient(settings, proxy_manager=manager)
+    assert client.provider_name() == "cartesia"
+    assert client.effective_model() == "sonic-3.6" and client.is_configured()
+    out_dir = tmp_path / "speech"
+    result = await client.synthesize("**你好**", out_dir, voice="test-voice", fmt="OGG")
+    kwargs.assert_called_once_with("tts", target_url=endpoint, timeout=60.0)
+    factory.assert_called_once_with(
+        proxy=proxy, timeout=60.0, trust_env=False, follow_redirects=False
+    )
+    conversion.assert_awaited_once_with(result.with_suffix(".mp3"), "ogg")
+    assert result.read_bytes() == b"OggSconverted" and list(out_dir.iterdir()) == [result]
+
+
+async def test_cartesia_without_key_uses_edge_only_in_non_strict_mode(
+    tmp_path,
+    monkeypatch,
+    edge_communicate,
+    caplog,
+):
+    factory = Mock()
+    monkeypatch.setattr(tts.httpx, "AsyncClient", factory)
+    client = tts.TTSClient(
+        _settings(tmp_path, TTS_PROVIDER="cartesia", TTS_API_KEY=" ", TTS_VOICE="cartesia-voice-id")
+    )
+    assert not client.is_configured()
+    with pytest.raises(tts.TTSConfigError, match="请先配置 Cartesia API Key。") as exc:
+        await client.synthesize("你好", tmp_path, strict=True)
+    assert exc.value.provider == "cartesia" and not exc.value.auth_failed
+    edge_communicate.assert_not_called()
+    result = await client.synthesize("你好", tmp_path)
+    edge_communicate.assert_called_once_with(
+        "你好", voice="zh-CN-XiaoxiaoNeural", rate="+15%", proxy=""
+    )
+    assert result.read_bytes() == b"edge-mp3"
+    assert "改用 Edge TTS" in caplog.text
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("provider", ["cartesia", "openai", "elevenlabs", "custom"])
+async def test_http_tts_auth_errors_are_structured_and_never_fall_back(
+    tmp_path,
+    monkeypatch,
+    edge_communicate,
+    provider,
+    status,
+):
+    key = "fixture-secret-key"
+    _mock_http(monkeypatch, lambda _: httpx.Response(status, json={"error": key}))
+    client = tts.TTSClient(
+        _settings(
+            tmp_path,
+            TTS_PROVIDER=provider,
+            TTS_API_KEY=key,
+            TTS_VOICE="test-voice",
+            TTS_API_BASE_URL="https://tts.example/generate" if provider == "custom" else "",
+        )
+    )
+    assert client.is_configured()
+    with pytest.raises(tts.TTSAuthError) as error:
+        await client.synthesize("你好", tmp_path)
+    exc = error.value
+    assert (exc.provider, exc.status_code, exc.auth_failed) == (provider, status, True)
+    assert key not in str(exc) and f"HTTP {status}" in str(exc)
+    if provider == "cartesia":
+        assert (
+            str(exc)
+            == f"Cartesia API Key 无效或已失效（HTTP {status}），请在系统设置更新 TTS API Key。"
+        )
+    edge_communicate.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("status", [307, 429, 200])
+async def test_http_tts_rejects_redirect_upstream_failure_and_empty_audio(
+    tmp_path, monkeypatch, status
+):
+    factory = _mock_http(
+        monkeypatch,
+        lambda _: httpx.Response(
+            status,
+            headers={"Location": "http://localhost:80"},
+            content=b"echoed-key" if status != 200 else b"",
+        ),
+    )
+    client = tts.TTSClient(_settings(tmp_path, TTS_PROVIDER="cartesia", TTS_API_KEY="echoed-key"))
+    with pytest.raises(tts.TTSError) as error:
+        await client.synthesize("你好", tmp_path)
+    assert error.value.status_code == status and not error.value.auth_failed
+    assert "echoed-key" not in str(error.value)
+    assert factory.call_args.kwargs["follow_redirects"] is False
+    assert not list(tmp_path.iterdir())
+
+
+async def test_openai_compatible_json_error_is_not_saved_as_an_mp3(tmp_path, monkeypatch):
+    _mock_http(monkeypatch, lambda _: httpx.Response(200, json={"error": "fixture-secret"}))
+    settings = _settings(tmp_path, TTS_PROVIDER="openai", TTS_API_BASE_URL="http://localhost")
+    with pytest.raises(tts.TTSError, match="JSON") as error:
+        await tts.TTSClient(settings).synthesize("Test", tmp_path)
+    assert "fixture-secret" not in str(error.value) and not list(tmp_path.iterdir())
+
+
+async def test_edge_auth_error_removes_partial_save_without_exposing_upstream_detail(
+    tmp_path,
+    edge_communicate,
+):
+    async def save(path):
+        Path(path).write_bytes(b"partial")
+        raise ClientResponseError(None, (), status=403, message="fixture-secret")
+
+    edge_communicate.return_value.save.side_effect = save
+    with pytest.raises(tts.TTSAuthError) as error:
+        await tts.TTSClient(_settings(tmp_path)).synthesize("Test", tmp_path)
+    assert (error.value.provider, error.value.status_code, error.value.auth_failed) == (
+        "edge",
+        403,
+        True,
+    )
+    assert "fixture-secret" not in str(error.value) and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("provider", "key", "url"),
+    [
+        ("edge", "", ""),
+        ("cartesia", "", ""),  # The missing-key Edge fallback uses the same policy.
+        ("cartesia", "fixture-key", ""),
+        ("openai", "fixture-key", ""),
+        ("elevenlabs", "fixture-key", ""),
+        ("custom", "", "https://tts.example/generate"),
+    ],
+)
+async def test_tts_proxy_only_blocks_before_connection(
+    tmp_path,
+    monkeypatch,
+    edge_communicate,
+    provider,
+    key,
+    url,
+):
+    factory = Mock()
+    monkeypatch.setattr(tts.httpx, "AsyncClient", factory)
+    client = tts.TTSClient(
+        _settings(
+            tmp_path,
+            TTS_PROVIDER=provider,
+            TTS_API_KEY=key,
+            TTS_API_BASE_URL=url,
+            PROXY_ENABLED=True,
+            PROXY_ONLY=True,
+        )
+    )
+    with pytest.raises(ProxyRequiredError, match="tts"):
+        await client.synthesize("你好", tmp_path)
+    factory.assert_not_called()
+    edge_communicate.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("base", "url", "key", "model", "rate", "speed"),
+    [
+        ("", "https://api.openai.com/v1/audio/speech", "fixture-key", "", "+20%", 1.2),
+        (
+            "http://127.0.0.1:8880/v1/",
+            "http://127.0.0.1:8880/v1/audio/speech",
+            "",
+            "kokoro",
+            "-10%",
+            0.9,
+        ),
+        (
+            "http://127.0.0.1:8880/v1/audio/speech?style=soft",
+            "http://127.0.0.1:8880/v1/audio/speech?style=soft",
+            "",
+            "kokoro",
+            "1.25",
+            1.25,
+        ),
+    ],
+)
+async def test_openai_speech_endpoint_and_keyless_local_compatibility(
+    tmp_path,
+    monkeypatch,
+    base,
+    url,
+    key,
+    model,
+    rate,
+    speed,
+):
+    def respond(request):
+        assert request.method == "POST" and str(request.url) == url
+        assert request.headers.get("authorization") == (f"Bearer {key}" if key else None)
+        assert json.loads(request.content) == {
+            "model": model or "tts-1",
+            "input": "A test.",
+            "voice": "alloy",
+            "response_format": "mp3",
+            "speed": speed,
+        }
+        return httpx.Response(200, content=b"test-openai-mp3")
+
+    _mock_http(monkeypatch, respond)
+    client = tts.TTSClient(
+        _settings(
+            tmp_path,
+            TTS_PROVIDER="openai",
+            TTS_API_BASE_URL=base,
+            TTS_API_KEY=key,
+            TTS_MODEL=model,
+            TTS_RATE=rate,
+            TTS_VOICE="",
+            PROXY_ONLY=not key,  # Explicit loopback exceptions remain valid under PROXY_ONLY.
+        )
+    )
+    assert client.is_configured() and client.effective_model() == (model or "tts-1")
+    result = await client.synthesize("A test.", tmp_path)
+    assert result.suffix == ".mp3" and result.read_bytes() == b"test-openai-mp3"
+
+
+@pytest.mark.parametrize("base", ["", "https://api.openai.com/v1/audio/speech"])
+async def test_official_openai_requires_a_key(tmp_path, monkeypatch, base):
+    factory = Mock()
+    monkeypatch.setattr(tts.httpx, "AsyncClient", factory)
+    client = tts.TTSClient(_settings(tmp_path, TTS_PROVIDER="openai", TTS_API_BASE_URL=base))
+    with pytest.raises(tts.TTSConfigError, match="OpenAI API Key"):
+        await client.synthesize("A test.", tmp_path)
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("rate", "speed"),
+    [
+        ("+0%", 1.0),
+        ("slow", 1.0),
+        ("", 1.0),
+        ("NaN", 1.0),
+        ("inf", 1.0),
+        ("-90%", 0.25),
+        ("5.0", 4.0),
+    ],
+)
+def test_rate_to_speed_clamps_and_defaults(rate, speed):
+    assert tts._rate_to_speed(rate) == speed
+
+
+@pytest.mark.parametrize(
+    ("base", "url"),
+    [
+        ("", "https://api.elevenlabs.io/v1/text-to-speech/voice%2Fid%20one"),
+        ("https://speech.example/v1", "https://speech.example/v1/text-to-speech/voice%2Fid%20one"),
+        (
+            "https://speech.example/gateway/text-to-speech?output_format=mp3_44100_128",
+            "https://speech.example/gateway/text-to-speech/voice%2Fid%20one?output_format=mp3_44100_128",
+        ),
+    ],
+)
+async def test_elevenlabs_sends_voice_id_header_and_language(tmp_path, monkeypatch, base, url):
+    def respond(request):
+        assert request.method == "POST" and str(request.url) == url
+        assert request.headers["xi-api-key"] == "fixture-eleven-key"
+        assert request.headers["accept"] == "audio/mpeg"
+        assert json.loads(request.content) == {
+            "text": "Test",
+            "model_id": "eleven_multilingual_v2",
+            "language_code": "en",
+        }
+        return httpx.Response(200, content=b"test-eleven-mp3")
+
+    _mock_http(monkeypatch, respond)
+    client = tts.TTSClient(
+        _settings(
+            tmp_path,
+            TTS_PROVIDER="elevenlabs",
+            TTS_API_BASE_URL=base,
+            TTS_API_KEY="fixture-eleven-key",
+            TTS_VOICE="voice/id one",
+            TTS_LANGUAGE=" en ",
+        )
+    )
+    result = await client.synthesize("Test", tmp_path)
+    assert result.suffix == ".mp3" and result.read_bytes() == b"test-eleven-mp3"
+
+
+@pytest.mark.parametrize(
+    ("provider", "key", "voice", "message"),
+    [
+        ("cartesia", "test", "", "Cartesia 音色 ID"),
+        ("elevenlabs", "", "voice", "ElevenLabs API Key"),
+        ("elevenlabs", "test", "", "ElevenLabs 音色 ID"),
+    ],
+)
+async def test_provider_validates_required_voice_and_key(
+    tmp_path, monkeypatch, provider, key, voice, message
+):
+    factory = Mock()
+    monkeypatch.setattr(tts.httpx, "AsyncClient", factory)
+    with pytest.raises(tts.TTSConfigError, match=message):
+        await tts.TTSClient(
+            _settings(tmp_path, TTS_PROVIDER=provider, TTS_API_KEY=key, TTS_VOICE=voice)
+        ).synthesize(
+            "Test",
+            tmp_path,
+            strict=True,
+        )
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(("json_response", "fmt"), [(False, "ogg"), (True, "mp3")])
+async def test_custom_tts_substitutes_templates_and_converts_wav(
+    tmp_path, monkeypatch, json_response, fmt
+):
+    wav = b"RIFF\x04\x00\x00\x00WAVE"
+
+    def respond(request):
+        assert (
+            request.method == "POST" and str(request.url) == "https://speech.example/generate?q=zh"
+        )
+        assert request.headers["content-type"] == "application/json"
+        assert request.headers.get_list("authorization") == ["Token fixture-key"]
+        assert request.headers["x-api-key"] == "fixture-key"
+        assert request.headers["x-revision"] == "2"
+        assert json.loads(request.content) == {
+            "utterance": '他说 "{{voice}}"。 下一句',
+            "params": [
+                "voice-test",
+                "1.2x",
+                1.2,
+                {"extra": "model-test/zh/+20%", "key": "fixture-key"},
+            ],
+        }
+        if json_response:
+            encoded = base64.b64encode(wav).decode()
+            return httpx.Response(
+                200, json={"data": {"audio_base64": f"data:audio/wav;base64,{encoded}"}}
+            )
+        return httpx.Response(
+            200, content=wav, headers={"Content-Type": "application/octet-stream"}
+        )
+
+    async def convert(path, target):
+        assert path.suffix == ".wav" and path.read_bytes() == wav and target == fmt
+        output = path.with_suffix(f".{target}")
+        output.write_bytes(b"converted-wav")
+        return output
+
+    _mock_http(monkeypatch, respond)
+    monkeypatch.setattr(tts, "ffmpeg_available", lambda: True)
+    monkeypatch.setattr(tts, "convert_audio", convert)
+    client = tts.TTSClient(
+        _settings(
+            tmp_path,
+            TTS_PROVIDER="custom",
+            TTS_API_BASE_URL="https://speech.example/generate?q=zh",
+            TTS_API_KEY="fixture-key",
+            TTS_MODEL="model-test",
+            TTS_LANGUAGE="zh",
+            TTS_RATE="+20%",
+            TTS_CUSTOM_HEADERS='{"aUtHoRiZaTiOn":"Token {{api_key}}","X-API-Key":"{{api_key}}","X-Revision":2}',
+            TTS_CUSTOM_BODY='{"utterance":"{{text}}","params":["{{voice}}","{{speed}}x","{{speed}}",'
+            '{"extra":"{{model}}/{{language}}/{{rate}}","key":"{{api_key}}"}]}',
+        )
+    )
+    result = await client.synthesize(
+        '他说 "{{voice}}"。\n下一句', tmp_path, voice="voice-test", fmt=fmt
+    )
+    assert result.suffix == f".{fmt}" and result.read_bytes() == b"converted-wav"
+    assert list(tmp_path.iterdir()) == [result]
+
+
+@pytest.mark.parametrize("location", [("audio",), ("audio_base64",), ("data",), ("data", "audio")])
+async def test_custom_tts_accepts_base64_fields_and_retains_actual_format_without_ffmpeg(
+    tmp_path,
+    monkeypatch,
+    location,
+):
+    def respond(request):
+        assert request.headers["authorization"] == "Bearer fixture-key"
+        assert json.loads(request.content) == {"text": "Test", "format": "mp3"}
+        encoded = base64.b64encode(b"fLaCtest-audio").decode()
+        payload = {location[-1]: encoded}
+        if len(location) > 1:
+            payload = {location[0]: payload}
+        return httpx.Response(200, json=payload)
+
+    _mock_http(monkeypatch, respond)
+    monkeypatch.setattr(tts, "ffmpeg_available", lambda: False)
+    client = tts.TTSClient(
+        _settings(
+            tmp_path,
+            TTS_PROVIDER="custom",
+            TTS_API_BASE_URL="http://localhost/tts",
+            TTS_API_KEY="fixture-key",
+            TTS_VOICE="",
+        )
+    )
+    result = await client.synthesize("Test", tmp_path)
+    assert result.suffix == ".flac" and result.read_bytes() == b"fLaCtest-audio"
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"TTS_API_BASE_URL": "ftp://example.com/fixture-key"}, "tts_api_base_url"),
+        ({"TTS_CUSTOM_HEADERS": '{"X-Key":"fixture-key\n"}'}, "tts_custom_headers"),
+        (
+            {
+                "TTS_CUSTOM_HEADERS": '{"X-Key":"{{api_key}}"}',
+                "TTS_API_KEY": "fixture-key\r\nextra",
+            },
+            "tts_custom_headers",
+        ),
+        ({"TTS_CUSTOM_BODY": '["fixture-key"]'}, "tts_custom_body"),
+    ],
+)
+async def test_invalid_custom_tts_configuration_is_safe(tmp_path, monkeypatch, fields, message):
+    factory = Mock()
+    monkeypatch.setattr(tts.httpx, "AsyncClient", factory)
+    settings = _settings(
+        tmp_path, TTS_PROVIDER="custom", **({"TTS_API_BASE_URL": "https://speech.example"} | fields)
+    )
+    with pytest.raises(tts.TTSConfigError, match=message) as exc:
+        await tts.TTSClient(settings).synthesize("Test", tmp_path)
+    assert "fixture-key" not in str(exc.value)
+    factory.assert_not_called()
+
+
+async def test_custom_tts_rejects_json_without_valid_audio(tmp_path, monkeypatch):
+    _mock_http(monkeypatch, lambda _: httpx.Response(200, json={"audio": "fixture-key!"}))
+    settings = _settings(tmp_path, TTS_PROVIDER="custom", TTS_API_BASE_URL="https://speech.example")
+    with pytest.raises(tts.TTSError, match="Base64") as exc:
+        await tts.TTSClient(settings).synthesize("Test", tmp_path)
+    assert "fixture-key" not in str(exc.value) and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_tts_cleans_up_partial_transcode_on_failure_or_cancellation(
+    tmp_path, monkeypatch, cancelled
+):
+    entered = asyncio.Event()
+
+    async def convert(path, target):
+        path.with_suffix(f".{target}").write_bytes(b"partial")
+        entered.set()
+        if cancelled:
+            await asyncio.Future()
+        raise RuntimeError("upstream included fixture-key and URLs in audio metadata")
+
+    _mock_http(monkeypatch, lambda _: httpx.Response(200, content=b"ID3cartesia"))
+    monkeypatch.setattr(tts, "ffmpeg_available", lambda: True)
+    monkeypatch.setattr(tts, "convert_audio", convert)
+    client = tts.TTSClient(_settings(tmp_path, TTS_PROVIDER="cartesia", TTS_API_KEY="fixture-key"))
+    prior = tmp_path / "tts-existing.mp3"
+    prior.write_bytes(b"prior")
+    task = asyncio.create_task(client.synthesize("Test", tmp_path, fmt="ogg"))
+    await asyncio.wait_for(entered.wait(), 2)
+    if cancelled:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        with pytest.raises(tts.TTSError, match="FFmpeg") as exc:
+            await task
+        assert "fixture-key" not in str(exc.value)
+    assert list(tmp_path.iterdir()) == [prior] and prior.read_bytes() == b"prior"

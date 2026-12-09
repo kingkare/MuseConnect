@@ -1,6 +1,7 @@
 export type ImChannel = "qq" | "qq_bot" | "telegram" | "feishu" | "dingtalk" | "discord";
 export type ChannelType = ImChannel | "web";
 export type SessionId = string | null;
+export type TtsProvider = "edge" | "cartesia" | "openai" | "elevenlabs" | "custom";
 
 export interface Health {
   ok: boolean;
@@ -90,9 +91,18 @@ export interface SettingsView {
     has_stt_api_key: boolean;
     stt_model: string;
     stt_language: string;
+    tts_provider: TtsProvider;
+    tts_api_base_url: string;
+    tts_api_key: string;
+    has_tts_api_key: boolean;
+    tts_model: string;
+    tts_language: string;
     tts_voice: string;
     tts_rate: string;
     tts_default_mode: "auto" | "on" | "off";
+    tts_cartesia_version: string;
+    tts_custom_headers: string;
+    tts_custom_body: string;
   };
   muse: {
     watch_interval_sec: number;
@@ -118,6 +128,19 @@ export interface SettingsUpdateResponse {
   reloaded_sections: string[];
   settings: SettingsView;
   channel_statuses: ChannelStatus[];
+}
+
+export interface TTSTestResponse {
+  ok: boolean;
+  provider: TtsProvider;
+  model: string;
+  voice: string;
+  mime_type?: string | null;
+  size_bytes?: number | null;
+  duration_ms: number;
+  audio_url?: string | null;
+  error?: string | null;
+  auth_failed?: boolean;
 }
 
 export interface AboutInfo {
@@ -348,6 +371,9 @@ export interface Status {
   media: {
     stt_configured: boolean;
     stt_model: string;
+    tts_provider?: TtsProvider;
+    tts_configured?: boolean;
+    tts_model?: string;
     tts_voice: string;
     tts_default_mode: "auto" | "on" | "off";
     ffmpeg_available: boolean;

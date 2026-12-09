@@ -24,6 +24,7 @@ from muse_connect.core.push import (
     normalize_push_route,
     parse_thread_id_from_conversation_key,
 )
+from muse_connect.media.tts import TTSAuthError, TTSError
 from muse_connect.models import (
     IM_CHANNELS,
     ApprovalRequest,
@@ -757,12 +758,17 @@ class MessageRouter:
             for status in self.channels.statuses()
             if status.enabled and status.connected
         )
+        tts_status = "未配置"
+        if self.tts is not None:
+            provider = self.tts.provider_name()
+            voice = self.tts.effective_voice()
+            tts_status = " · ".join(filter(None, ("" if provider == "edge" else provider, voice)))
         return (
             f"Muse 网关：{'已连接' if gateway.connected else '未连接'}，"
             f"{'已验证' if gateway.authenticated else '待验证'}\n"
             f"VM ID：{gateway.vm_id or '—'}\n在线频道：{online or '无'}\n"
             f"STT：{'已配置' if self.stt is not None and self.stt.is_configured() else '未配置'}"
-            f" · TTS：{self.settings.tts_voice if self.tts is not None else '未配置'}\n"
+            f" · TTS：{tts_status or '未配置'}\n"
             f"代理：{mode}"
         )
 
@@ -1005,13 +1011,35 @@ class MessageRouter:
                         kind=AttachmentKind.VOICE,
                         filename=path.name,
                         local_path=str(path),
-                        mime_type="audio/ogg" if path.suffix.lower() == ".ogg" else "audio/mpeg",
+                        mime_type={".ogg": "audio/ogg", ".wav": "audio/wav", ".flac": "audio/flac"}.get(
+                            path.suffix.lower(), "audio/mpeg"
+                        ),
                     )
                 )
             except ProxyRequiredError as exc:
                 await self._record_proxy_block(exc, message.channel)
-                reply_text = f"{reply.text}\n\n语音合成：{exc}"
+                reply_text += f"\n\n语音合成：{exc}"
                 ok = False
+            except TTSAuthError as exc:
+                await self.store.record_activity(
+                    level="error",
+                    kind="media",
+                    title="TTS 密钥无效或已失效",
+                    detail=str(exc),
+                    channel=message.channel.value,
+                    metadata={"provider": exc.provider, "status_code": exc.status_code},
+                )
+                reply_text += f"\n\n语音合成：{exc}"
+                ok = False
+            except TTSError as exc:
+                await self.store.record_activity(
+                    level="warn",
+                    kind="media",
+                    title="语音合成失败",
+                    detail=str(exc),
+                    channel=message.channel.value,
+                    metadata={"provider": exc.provider, "status_code": exc.status_code},
+                )
             except Exception:
                 await self.store.record_activity(
                     level="warn", kind="media", title="语音合成失败", channel=message.channel.value

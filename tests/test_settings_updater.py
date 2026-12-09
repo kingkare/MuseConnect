@@ -131,9 +131,18 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "has_stt_api_key": False,
             "stt_model": "whisper-1",
             "stt_language": "zh",
+            "tts_provider": "edge",
+            "tts_api_base_url": "",
+            "tts_api_key": "",
+            "has_tts_api_key": False,
+            "tts_model": "",
+            "tts_language": "",
             "tts_voice": "zh-CN-XiaoxiaoNeural",
             "tts_rate": "+0%",
             "tts_default_mode": "auto",
+            "tts_cartesia_version": "2026-08-14",
+            "tts_custom_headers": "",
+            "tts_custom_body": "",
         },
         "muse": {
             "watch_interval_sec": 2.5,
@@ -192,6 +201,81 @@ async def test_settings_secret_mask_replace_and_clear(
     assert _section(cleared, section)[key] == ""
     assert _section(cleared, section)[f"has_{key}"] is False
     assert json.loads(await store.get_kv(SETTINGS_KV_KEY) or "{}") == {attr: ""}
+
+
+async def test_tts_key_requires_explicit_clear_in_saved_settings(
+    settings: Settings, store: StateStore
+) -> None:
+    settings.tts_api_key = "env-tts-key"
+    startup = settings.model_copy()
+    manager = RuntimeSettingsManager(settings)
+    saved = manager.to_view()["voice"]
+    assert saved["tts_api_key"] == SECRET_MASK and saved["has_tts_api_key"]
+
+    view, changed = await manager.update(
+        store,
+        {
+            "voice": {
+                "tts_provider": "cartesia",
+                "tts_api_key": "updated-tts-key",
+                "tts_voice": "cartesia-voice",
+            }
+        },
+    )
+    assert changed == ["voice"] and settings.tts_api_key == "updated-tts-key"
+    assert view["voice"]["tts_api_key"] == SECRET_MASK and "updated-tts-key" not in json.dumps(view)
+    for value in ("", " ", SECRET_MASK):
+        assert await manager.update(store, {"voice": {"tts_api_key": value}}) == (view, [])
+    assert manager.voice_candidate({}).tts_api_key == "updated-tts-key"
+    assert manager.voice_candidate({"tts_api_key": SECRET_MASK}).tts_api_key == "updated-tts-key"
+    assert manager.voice_candidate({"tts_api_key": ""}).tts_api_key == ""
+    assert settings.tts_api_key == "updated-tts-key"
+
+    cleared, changed = await manager.update(
+        store,
+        {
+            "voice": {
+                "clear_tts_api_key": True,
+                "tts_api_key": SECRET_MASK,
+            }
+        },
+    )
+    assert changed == ["voice"] and settings.tts_api_key == ""
+    assert not cleared["voice"]["has_tts_api_key"] and cleared["voice"]["tts_api_key"] == ""
+    assert await RuntimeSettingsManager(startup).load_from_store(store) == cleared
+    assert startup.tts_api_key == ""
+
+
+async def test_custom_tts_validates_merged_settings_and_hot_reloads(
+    settings: Settings, store: StateStore
+) -> None:
+    manager = RuntimeSettingsManager(settings)
+    events = []
+
+    async def on_change(sections):
+        events.append((sections, settings.tts_provider, settings.tts_api_base_url))
+
+    manager.add_change_listener(on_change)
+    message = "使用自定义 HTTP TTS 时，voice.tts_api_base_url 须为有效的 http:// 或 https:// 地址。"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        await manager.update(store, {"voice": {"tts_provider": "custom", "tts_model": "test"}})
+    assert settings.tts_provider == "edge" and settings.tts_model == ""
+    assert await store.get_kv(SETTINGS_KV_KEY) is None and not events
+
+    url = "http://[::1]:8880/generate?format=mp3"
+    voice = {
+        "tts_provider": "custom",
+        "tts_api_base_url": url,
+        "tts_custom_headers": '{"X-Token":"{{api_key}}","X-Feature":true}',
+        "tts_custom_body": '{"input":"{{text}}","speed":"{{speed}}"}',
+    }
+    view, changed = await manager.update(store, {"voice": voice})
+    assert changed == ["voice"] and events == [({"voice"}, "custom", url)]
+    assert all(view["voice"][key] == value for key, value in voice.items())
+    with pytest.raises(ValueError, match=re.escape(message)):
+        await manager.update(store, {"voice": {"tts_api_base_url": ""}})
+    assert manager.to_view() == view
+    assert json.loads(await store.get_kv(SETTINGS_KV_KEY) or "null") == voice
 
 
 async def test_settings_persists_validated_changes_and_notifies_each_listener(
@@ -288,6 +372,19 @@ async def test_settings_reset_restores_startup_values_by_section_and_globally(
         ("feishu", "mode", "websocket"),
         ("feishu", "domain", "global"),
         ("voice", "tts_default_mode", "always"),
+        ("voice", "tts_provider", "unsupported"),
+        ("voice", "clear_tts_api_key", "true"),
+        ("voice", "tts_api_base_url", "ftp://example.com/speech"),
+        ("voice", "tts_api_base_url", "https:///speech"),
+        ("voice", "tts_api_base_url", "https://tts.example/speech "),
+        ("voice", "tts_api_base_url", "https://tts.example/speech#"),
+        ("voice", "tts_api_base_url", "https://tts.example:65536/speech"),
+        ("voice", "tts_custom_headers", '[["X-Key", "key"]]'),
+        ("voice", "tts_custom_headers", '{"X-Key":{"nested":"key"}}'),
+        ("voice", "tts_custom_headers", r'{"X-Key\u0000":"secret"}'),
+        ("voice", "tts_custom_headers", r'{"X-Key":"secret\r\nX-Injection"}'),
+        ("voice", "tts_custom_body", '["{{text}}"]'),
+        ("voice", "tts_custom_body", '{"voice":'),
         ("muse", "watch_interval_sec", 0.49),
         ("muse", "watch_interval_sec", float("nan")),
         ("muse", "reply_timeout_sec", 901),

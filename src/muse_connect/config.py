@@ -9,6 +9,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from muse_connect.models import VoiceMode
 
+DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
+DEFAULT_CARTESIA_VERSION = "2026-08-14"
+
 
 def _parse_csv_set(raw: str) -> set[str]:
     return {item.strip() for item in raw.split(",") if item.strip()}
@@ -157,10 +160,18 @@ class Settings(BaseSettings):
     stt_model: str = Field(default="whisper-1", alias="STT_MODEL")
     stt_language: str = Field(default="zh", alias="STT_LANGUAGE")
 
-    # Text-to-Speech (edge-tts)
-    tts_voice: str = Field(default="zh-CN-XiaoxiaoNeural", alias="TTS_VOICE")
+    # Text-to-Speech
+    tts_provider: str = Field(default="edge", alias="TTS_PROVIDER")
+    tts_api_base_url: str = Field(default="", alias="TTS_API_BASE_URL")
+    tts_api_key: str = Field(default="", alias="TTS_API_KEY")
+    tts_model: str = Field(default="", alias="TTS_MODEL")
+    tts_language: str = Field(default="", alias="TTS_LANGUAGE")
+    tts_voice: str = Field(default=DEFAULT_TTS_VOICE, alias="TTS_VOICE")
     tts_rate: str = Field(default="+0%", alias="TTS_RATE")
     tts_default_mode: VoiceMode = Field(default=VoiceMode.AUTO, alias="TTS_DEFAULT_MODE")
+    tts_cartesia_version: str = Field(default=DEFAULT_CARTESIA_VERSION, alias="TTS_CARTESIA_VERSION")
+    tts_custom_headers: str = Field(default="", alias="TTS_CUSTOM_HEADERS")
+    tts_custom_body: str = Field(default="", alias="TTS_CUSTOM_BODY")
 
     @property
     def data_dir(self) -> Path:

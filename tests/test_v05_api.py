@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from collections.abc import Iterator
 from datetime import datetime, timedelta
@@ -16,7 +17,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from muse_connect import __version__, main
 from muse_connect.config import Settings
-from muse_connect.core.settings_manager import SECRET_MASK, RuntimeSettingsManager
+from muse_connect.core.settings_manager import SECRET_MASK, SETTINGS_KV_KEY, RuntimeSettingsManager
 from muse_connect.media import tts
 from muse_connect.models import IM_CHANNELS, ChannelType, GatewayStatus, utc_now
 from muse_connect.proxy import ProxyConfig, ProxyManager, ProxyUpdateRequest
@@ -28,6 +29,7 @@ from tests.test_web import make_context
 _TOKEN = "v05-admin-fixture"
 _HEADERS = {"Authorization": f"Bearer {_TOKEN}"}
 _STT_KEY = "env-stt-test-key"
+_TTS_KEY = "env-tts-test-key"
 _FEISHU_SECRET = "env-feishu-test-secret"
 _ADAPTER_IMPORTS = {
     ChannelType.QQ: ("onebot_v11", "OneBotV11Adapter"),
@@ -50,6 +52,7 @@ def runtime_settings(tmp_path: Path, **overrides) -> Settings:
         "DISCORD_ENABLED": False,
         "STT_API_BASE_URL": "",
         "STT_API_KEY": _STT_KEY,
+        "TTS_API_KEY": _TTS_KEY,
         "MUSE_WATCH_INTERVAL_SEC": 2.5,
         "ACP_ENABLED": True,
         "ACP_APPROVAL_MODE": "ask",
@@ -102,6 +105,7 @@ def runtime(tmp_path: Path) -> Iterator[tuple[TestClient, AppContext]]:
         ("GET", "/api/settings", None),
         ("PUT", "/api/settings", {"voice": {"stt_model": "example"}}),
         ("POST", "/api/settings/reset", {}),
+        ("POST", "/api/settings/tts/test", {}),
         ("GET", "/api/system/about", None),
         ("GET", "/api/system/update-check", None),
     ],
@@ -131,7 +135,8 @@ def test_get_settings_contract_masks_every_configured_secret(runtime) -> None:
     assert view["channels"]["feishu"]["app_secret"] == SECRET_MASK
     assert view["voice"]["has_stt_api_key"] is True
     assert view["voice"]["stt_api_key"] == SECRET_MASK
-    assert _STT_KEY not in response.text and _FEISHU_SECRET not in response.text
+    assert view["voice"]["tts_api_key"] == SECRET_MASK and view["voice"]["has_tts_api_key"]
+    assert all(secret not in response.text for secret in (_STT_KEY, _TTS_KEY, _FEISHU_SECRET))
 
 
 def test_put_settings_applies_voice_muse_acp_and_channel_fields(runtime, monkeypatch) -> None:
@@ -203,6 +208,256 @@ def test_put_settings_applies_voice_muse_acp_and_channel_fields(runtime, monkeyp
     activity = client.get("/api/activities").json()["activities"][-1]
     assert (activity["kind"], activity["title"]) == ("system", "已更新系统设置")
     assert _STT_KEY not in str(activity) and _FEISHU_SECRET not in str(activity)
+
+
+def _tts_transport(context, monkeypatch, handler):
+    client_kwargs = context.proxy_manager.httpx_client_kwargs
+
+    def routed(scope, **kwargs):
+        assert scope == "tts"
+        return client_kwargs(scope, **kwargs) | {"transport": httpx.MockTransport(handler)}
+
+    monkeypatch.setattr(context.proxy_manager, "httpx_client_kwargs", routed)
+
+
+def test_tts_settings_hot_reload_and_preview_returns_downloadable_mp3(runtime, monkeypatch):
+    client, context = runtime
+    live_tts = context.tts
+    response = client.put(
+        "/api/settings",
+        json={
+            "voice": {
+                "tts_provider": "cartesia",
+                "tts_api_key": SECRET_MASK,
+                "tts_voice": "saved-voice",
+            }
+        },
+    )
+    assert response.status_code == 200 and response.json()["reloaded_sections"] == ["voice"]
+    assert context.tts is live_tts and live_tts.provider_name() == "cartesia"
+    media = client.get("/api/status").json()["media"]
+    assert media == client.get("/api/info/overview").json()["media"]
+    assert (
+        media["tts_provider"],
+        media["tts_configured"],
+        media["tts_model"],
+        media["tts_voice"],
+    ) == ("cartesia", True, "sonic-3.6", "saved-voice")
+    posted = []
+    audio = b"ID3short-test-mp3"
+
+    def synthesize(request):
+        posted.append((str(request.url), json.loads(request.content)))
+        assert request.headers["Authorization"] == f"Bearer {_TTS_KEY}"
+        return httpx.Response(200, content=audio, headers={"Content-Type": "audio/mpeg"})
+
+    _tts_transport(context, monkeypatch, synthesize)
+    saved_preview = client.post("/api/settings/tts/test")
+    assert saved_preview.status_code == 200
+    assert saved_preview.json()["ok"] and saved_preview.json()["voice"] == "saved-voice"
+    assert posted[0][0] == "https://api.cartesia.ai/tts/bytes"
+    assert posted[0][1]["transcript"] == "你好，这是 MuseConnect 语音合成测试。"
+
+    before = client.get("/api/settings").json()
+    persisted = client.portal.call(context.store.get_kv, SETTINGS_KV_KEY)
+    response = client.post(
+        "/api/settings/tts/test",
+        json={
+            "text": "**试听**",
+            "voice": {
+                "tts_provider": "openai",
+                "tts_api_key": SECRET_MASK,
+                "tts_voice": "",
+                "tts_rate": "1.25",
+            },
+        },
+    )
+    result = response.json()
+    assert response.status_code == 200
+    assert result == {
+        "ok": True,
+        "provider": "openai",
+        "model": "tts-1",
+        "voice": "alloy",
+        "mime_type": "audio/mpeg",
+        "size_bytes": len(audio),
+        "duration_ms": result["duration_ms"],
+        "audio_url": result["audio_url"],
+        "error": None,
+        "auth_failed": False,
+    }
+    assert isinstance(result["duration_ms"], int) and result["duration_ms"] >= 0
+    assert result["audio_url"].startswith("/api/media/tts-") and result["audio_url"].endswith(
+        ".mp3"
+    )
+    download = client.get(result["audio_url"])
+    assert download.status_code == 200 and download.content == audio
+    assert download.headers["content-type"] == "audio/mpeg"
+    assert posted[1] == (
+        "https://api.openai.com/v1/audio/speech",
+        {
+            "model": "tts-1",
+            "input": "试听",
+            "voice": "alloy",
+            "response_format": "mp3",
+            "speed": 1.25,
+        },
+    )
+    assert _TTS_KEY not in response.text
+    assert client.get("/api/settings").json() == before and context.settings.tts_api_key == _TTS_KEY
+    assert client.portal.call(context.store.get_kv, SETTINGS_KV_KEY) == persisted
+
+
+def test_tts_preview_auth_error_records_console_alert_without_exposing_draft_key(
+    runtime, monkeypatch
+):
+    client, context = runtime
+    key = "draft-cartesia-secret"
+
+    def synthesize(request):
+        assert request.headers["Authorization"] == f"Bearer {key}"
+        return httpx.Response(403, json={"error": f"Invalid API Key: {key}"})
+
+    _tts_transport(context, monkeypatch, synthesize)
+    response = client.post(
+        "/api/settings/tts/test",
+        json={
+            "voice": {
+                "tts_provider": "cartesia",
+                "tts_api_key": key,
+                "tts_voice": "draft-voice",
+            }
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert not result["ok"] and result["auth_failed"] and result["audio_url"] is None
+    assert (result["provider"], result["model"], result["voice"]) == (
+        "cartesia",
+        "sonic-3.6",
+        "draft-voice",
+    )
+    assert "HTTP 403" in result["error"] and key not in response.text
+    activity_response = client.get("/api/activities")
+    assert key not in activity_response.text
+    (event,) = activity_response.json()["activities"]
+    assert (event["level"], event["kind"], event["title"], event["channel"]) == (
+        "error",
+        "media",
+        "TTS 密钥无效或已失效",
+        "web",
+    )
+    assert event["detail"] == result["error"]
+    assert event["metadata"] == {"provider": "cartesia", "status_code": 403}
+    assert context.settings.tts_api_key == _TTS_KEY and context.settings.tts_provider == "edge"
+    assert client.portal.call(context.store.get_kv, SETTINGS_KV_KEY) is None
+    assert not list(context.settings.media_dir.glob("tts-*"))
+
+
+def test_tts_preview_empty_key_clears_only_draft_and_saved_clear_is_explicit(runtime, monkeypatch):
+    client, context = runtime
+    communicate = Mock()
+    monkeypatch.setattr(tts.edge_tts, "Communicate", communicate)
+    response = client.post(
+        "/api/settings/tts/test",
+        json={
+            "voice": {
+                "tts_provider": "cartesia",
+                "tts_api_key": "",
+            }
+        },
+    )
+    result = response.json()
+    assert response.status_code == 200
+    assert not result["ok"] and not result["auth_failed"] and result["audio_url"] is None
+    assert result["error"] == "请先配置 Cartesia API Key。" and result["provider"] == "cartesia"
+    communicate.assert_not_called()
+    assert context.settings.tts_api_key == _TTS_KEY
+
+    unchanged = client.put("/api/settings", json={"voice": {"tts_api_key": ""}})
+    assert unchanged.status_code == 200 and unchanged.json()["reloaded_sections"] == []
+    assert unchanged.json()["settings"]["voice"]["has_tts_api_key"]
+    cleared = client.put("/api/settings", json={"voice": {"clear_tts_api_key": True}})
+    assert cleared.status_code == 200 and cleared.json()["reloaded_sections"] == ["voice"]
+    assert not cleared.json()["settings"]["voice"]["has_tts_api_key"]
+    assert context.settings.tts_api_key == ""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '{"voice":{"tts_api_key":"validation-fixture","tts_custom_body":"[]"}}',
+        '{"text":["validation-fixture"]}',
+        '{"voice":{"validation-fixture":"invalid"}}',
+        '{"voice":{"tts_api_key":"validation-fixture"',
+    ],
+)
+def test_tts_preview_validation_returns_safe_failure(runtime, body):
+    client, context = runtime
+    response = client.post(
+        "/api/settings/tts/test", content=body, headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 200 and "validation-fixture" not in response.text
+    result = response.json()
+    assert not result["ok"] and not result["auth_failed"] and result["audio_url"] is None
+    assert result["error"] and context.settings.tts_api_key == _TTS_KEY
+    activity_response = client.get("/api/activities")
+    assert "validation-fixture" not in activity_response.text
+    assert activity_response.json()["activities"][-1]["level"] == "warn"
+
+
+def test_tts_preview_respects_proxy_only(tmp_path, monkeypatch):
+    app = main.build_runtime(runtime_settings(tmp_path, PROXY_ONLY=True, PROXY_ENABLED=False))
+    factory = Mock()
+    monkeypatch.setattr(tts.httpx, "AsyncClient", factory)
+    with TestClient(app, headers=_HEADERS) as client:
+        response = client.post("/api/settings/tts/test", json={"voice": {"tts_provider": "openai"}})
+        assert response.status_code == 200
+        assert not response.json()["ok"] and "仅走代理" in response.json()["error"]
+        assert client.get("/api/activities").json()["activities"][-1]["level"] == "warn"
+    factory.assert_not_called()
+
+
+def test_tts_preview_sanitizes_unexpected_errors(runtime, monkeypatch):
+    client, _ = runtime
+    synthesize = AsyncMock(side_effect=RuntimeError(f"Unexpected error with {_TTS_KEY}"))
+    monkeypatch.setattr(tts.TTSClient, "synthesize", synthesize)
+    response = client.post("/api/settings/tts/test", json={"voice": {"tts_provider": "openai"}})
+    assert response.status_code == 200
+    assert not response.json()["ok"] and not response.json()["auth_failed"]
+    assert response.json()["audio_url"] is None and _TTS_KEY not in response.text
+    assert synthesize.await_args.kwargs == {"fmt": "mp3", "strict": True}
+    activities = client.get("/api/activities")
+    assert (
+        _TTS_KEY not in activities.text and activities.json()["activities"][-1]["level"] == "warn"
+    )
+
+
+def test_tts_preview_does_not_publish_wav_as_mp3_without_ffmpeg(runtime, monkeypatch):
+    client, context = runtime
+    _tts_transport(
+        context,
+        monkeypatch,
+        lambda _: httpx.Response(
+            200,
+            content=b"RIFF\x04\x00\x00\x00WAVE",
+        ),
+    )
+    monkeypatch.setattr(tts, "ffmpeg_available", lambda: False)
+    response = client.post(
+        "/api/settings/tts/test",
+        json={
+            "voice": {
+                "tts_provider": "custom",
+                "tts_api_base_url": "http://localhost/generate",
+                "tts_api_key": "",
+            }
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert not result["ok"] and result["audio_url"] is None and "FFmpeg" in result["error"]
+    assert not list(context.settings.media_dir.glob("tts-*"))
 
 
 @pytest.mark.parametrize(

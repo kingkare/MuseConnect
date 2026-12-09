@@ -14,6 +14,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import quote
 from uuid import uuid4
@@ -32,6 +33,7 @@ from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
 from muse_connect.core.settings_manager import RuntimeSettingsManager
 from muse_connect.core.updater import UpdateChecker
+from muse_connect.media.tts import TTSClient, TTSConfigError, TTSError
 from muse_connect.models import (
     AcpBridgeStatus,
     AcpRemoteThread,
@@ -59,7 +61,6 @@ if TYPE_CHECKING:
     from muse_connect.channels.onebot_v11 import OneBotV11Adapter
     from muse_connect.core.push import PushConfigManager
     from muse_connect.media.stt import STTClient
-    from muse_connect.media.tts import TTSClient
     from muse_connect.muse.mock import MockMuseGateway
     from muse_connect.muse.watcher import MuseWatcher
 
@@ -97,6 +98,11 @@ class _TokenRequest(BaseModel):
 
 class _CookieRequest(BaseModel):
     cookie: str
+
+
+class _TTSTestRequest(BaseModel):
+    text: str = "你好，这是 MuseConnect 语音合成测试。"
+    voice: dict[str, Any] | None = None
 
 
 class _CreateChatRequest(BaseModel):
@@ -386,9 +392,13 @@ def create_app(
         return [*legacy, *registered.values()]
 
     def media_status() -> dict[str, Any]:
+        tts = context.tts
         return {
             "stt_configured": context.stt is not None and context.stt.is_configured(),
             "stt_model": settings.stt_model,
+            "tts_provider": settings.tts_provider,
+            "tts_configured": tts is not None and tts.is_configured(),
+            "tts_model": tts.effective_model() if tts is not None else settings.tts_model,
             "tts_voice": settings.tts_voice,
             "tts_default_mode": settings.tts_default_mode,
             "ffmpeg_available": shutil.which("ffmpeg") is not None,
@@ -453,6 +463,73 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
         return await settings_saved(view, changed, title="已恢复环境变量默认设置")
+
+    @api.post("/settings/tts/test")
+    async def test_tts(request: Request) -> dict[str, Any]:
+        started = monotonic()
+        tts = TTSClient(settings.model_copy(), proxy_manager=proxy_manager)
+        audio: dict[str, Any] = {"audio_url": None}
+        error = None
+        auth_failed = False
+        status_code = None
+        try:
+            raw = await request.body()
+            body = _TTSTestRequest.model_validate_json(raw) if raw.strip() else _TTSTestRequest()
+            if body.voice is not None:
+                try:
+                    candidate = settings_manager.voice_candidate(body.voice)
+                except ValueError as exc:
+                    raise TTSConfigError(str(exc), provider=tts.provider_name()) from None
+                tts = TTSClient(candidate, proxy_manager=proxy_manager)
+            path = await tts.synthesize(body.text, settings.media_dir, fmt="mp3", strict=True)
+            if path.suffix.lower() != ".mp3":
+                path.unlink(missing_ok=True)
+                raise TTSError(
+                    "试听需要 MP3 音频，请安装 FFmpeg 或让 TTS 服务返回 MP3。",
+                    provider=tts.provider_name(),
+                )
+            size = path.stat().st_size
+            if not size:
+                path.unlink(missing_ok=True)
+                raise TTSError("语音合成返回了空音频。", provider=tts.provider_name())
+            audio = {
+                "audio_url": f"/api/media/{quote(path.name, safe='')}",
+                "mime_type": "audio/mpeg",
+                "size_bytes": size,
+            }
+        except ValidationError:
+            # Pydantic includes submitted field values in its error strings.
+            error = "请检查语音合成测试的文本和设置格式。"
+        except TTSError as exc:
+            error, auth_failed, status_code = str(exc), exc.auth_failed, exc.status_code
+        except (ProxyRequiredError, ProxyValidationError) as exc:
+            error = str(exc)
+        except ValueError:
+            error = "请检查测试文本和语音设置，并输入可朗读的文本。"
+        except Exception:
+            error = "语音合成测试失败，请检查提供方设置和服务状态。"
+
+        provider = tts.provider_name()
+        duration_ms = round((monotonic() - started) * 1000)
+        if error is not None:
+            await context.store.record_activity(
+                level="error" if auth_failed else "warn",
+                kind="media",
+                title="TTS 密钥无效或已失效" if auth_failed else "语音合成测试失败",
+                detail=error,
+                channel="web",
+                metadata={"provider": provider, "status_code": status_code},
+            )
+        return {
+            "ok": error is None,
+            "provider": provider,
+            "model": tts.effective_model(),
+            "voice": tts.effective_voice(),
+            "duration_ms": duration_ms,
+            "error": error,
+            "auth_failed": auth_failed,
+            **audio,
+        }
 
     @api.get("/system/about")
     async def system_about() -> dict[str, Any]:

@@ -10,6 +10,7 @@ import { errorText, type ConsoleApi } from "@/lib/api";
 import { channelLabel, channelState, imChannels, imPlatforms } from "@/lib/channels";
 import type { ChannelStatus, GatewayStatus, ImChannel, Status } from "@/lib/contracts";
 import { cookieStatus, stampLabel, timeLabel } from "@/lib/presentation";
+import { ttsProviderLabels } from "@/lib/settings-fields";
 
 type ChannelStatuses = ReadonlyMap<ChannelStatus["channel"], ChannelStatus>;
 
@@ -188,8 +189,10 @@ function Capabilities({ status, go }: { status: Status; go: GoToSettings }) {
             <Badge tone={media.stt_configured ? "success" : "neutral"}>{media.stt_configured ? "已就绪" : "未配置"}</Badge>
           </DataRow>
           <DataRow name="语音合成">
+            <Badge>{ttsProviderLabels[media.tts_provider ?? "edge"]}</Badge>
             <span className="technical">{media.tts_voice || "—"}</span>
             <span className="data-subtle">{voiceMode[media.tts_default_mode] ?? media.tts_default_mode}</span>
+            {media.tts_configured === false && <Badge tone="warning">未配置</Badge>}
           </DataRow>
           <DataRow name="FFmpeg"><Badge tone={media.ffmpeg_available ? "success" : "neutral"}>
             {media.ffmpeg_available ? "可用" : "未就绪"}

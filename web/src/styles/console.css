@@ -1007,8 +1007,11 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .settings-panel .settings-field-label { padding-inline: 0; font-size: 13px; font-weight: 720; }
 .settings-panel .settings-input-surface, .settings-select select { width: 100%; min-height: 42px; border-radius: 8px; border-color: var(--border-strong); background: var(--background); }
 .settings-panel .settings-input-surface[data-state="focused"] { border-color: var(--ring); }
-.settings-panel .settings-input-surface[data-state="error"], .settings-select select[aria-invalid="true"] { border-color: var(--destructive); }
+.settings-panel .settings-input-surface[data-state="error"], .settings-panel textarea[aria-invalid="true"], .settings-select select[aria-invalid="true"] { border-color: var(--destructive); }
 .settings-input-text { min-width: 0; font: 13px/1.5 var(--font-mono); }
+.settings-panel textarea.settings-input-surface { resize: vertical; padding: 8px 11px; border-width: 1px; color: var(--foreground); }
+.settings-panel textarea.settings-input-surface:focus-visible { border-color: var(--ring); }
+.settings-panel textarea.settings-input-surface::placeholder { color: color-mix(in srgb, var(--muted-foreground) 60%, transparent); }
 .settings-field-hint { color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
 .settings-panel .settings-switch { align-self: center; justify-content: space-between; gap: 8px; height: auto; min-height: 43px; padding: 6px 8px; border-radius: 8px; color: var(--foreground); font-size: 13px; font-weight: 690; text-align: start; white-space: normal; }
 .settings-access { display: grid; gap: 8px; border-top: 1px solid var(--border); padding-top: 13px; }
@@ -1033,6 +1036,14 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .settings-presets { display: flex; flex-wrap: wrap; gap: 5px; }
 .settings-presets .settings-preset { height: auto; min-height: 32px; padding: 4px 7px; border-radius: 7px; font: 11px/1.4 var(--font-mono); }
 .settings-preset[aria-pressed="true"] { background: var(--selected); color: var(--primary); border-color: var(--border-strong); }
+.settings-tts-test { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; padding-top: 13px; border-top: 1px solid var(--border); }
+.settings-tts-test-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 9px; }
+.settings-tts-test-input { flex: 1 1 215px; min-width: 0; }
+.settings-tts-test-input .settings-input-text { font-family: var(--font-sans); }
+.settings-tts-test-controls .action-button { flex: none; min-height: 44px; margin-inline-start: auto; }
+.settings-tts-test-success { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 8px; background: var(--success-tint); color: var(--success); font-size: 13px; overflow-wrap: anywhere; }
+.settings-tts-test-success > svg { flex: none; }
+.settings-tts-test audio { display: block; width: 100%; }
 
 /* About: the brand and release sit above the quieter runtime inventory. */
 .about-sections { display: grid; grid-template-columns: minmax(0, 1fr); gap: 15px; }
@@ -1100,7 +1111,7 @@ textarea.cookie-input { -webkit-text-security: disc; }
   .settings-platforms { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .settings-page .settings-platform { min-height: 49px; }
   .settings-panel, .about-panel { padding: 14px; }
-  .settings-panel :is(input, select, button) { scroll-margin-block-start: 94px; }
+  .settings-panel :is(input, textarea, select, button) { scroll-margin-block-start: 94px; }
   .settings-input-text, .settings-select select { font-size: 16px; }
   .settings-action-buttons .action-button, .settings-select select, .settings-panel .settings-input-surface { min-height: 44px; }
   .about-hero .action-button, .about-release .action-button, .settings-webhook .action-button { min-height: 39px; }

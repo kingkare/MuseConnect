@@ -1,6 +1,6 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  AudioLines, ChevronDown, Copy, KeyRound, LoaderCircle, Mic, Network, RadioTower,
+  AudioLines, ChevronDown, CircleCheck, Copy, KeyRound, LoaderCircle, Mic, Network, RadioTower,
   RotateCcw, Save, SquareTerminal, Timer, Volume2, Waypoints,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
@@ -12,9 +12,11 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/ta
 import { useResource } from "@/hooks/use-resource";
 import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
 import { channelState, imChannels, imPlatforms, isImChannel } from "@/lib/channels";
-import type { ChannelStatus, ImChannel, SettingsUpdateResponse, SettingsView } from "@/lib/contracts";
+import type { ChannelStatus, ImChannel, SettingsUpdateResponse, SettingsView, TtsProvider } from "@/lib/contracts";
+import { fileSize } from "@/lib/presentation";
 import {
-  accessFields, isSettingsSection, readSection, settingsFields, settingsPatch, settingsSectionLabel,
+  accessFields, isSettingFieldVisible, isSettingsSection, readSection, settingsFields, settingsPatch, settingsSectionLabel,
+  ttsFieldsFor, ttsPreviewVoice, ttsProviderLabels,
   type SettingField, type SettingIssue, type SettingValue, type SettingsEdits, type SettingsSection,
 } from "@/lib/settings-fields";
 
@@ -27,7 +29,7 @@ const tabs = [
 const fieldClasses = { label: "settings-field-label", field: "settings-input-surface", input: "settings-input-text" };
 const tabLabels = { scrollLeft: "向左浏览设置分类", scrollRight: "向右浏览设置分类" };
 const sttFields = settingsFields.voice.filter(({ key }) => key.startsWith("stt_"));
-const ttsFields = settingsFields.voice.filter(({ key }) => key.startsWith("tts_"));
+const defaultTtsTestText = "你好，这是 MuseConnect 语音合成测试。";
 const enabledField = { key: "enabled", label: "启用此平台", kind: "switch" } as const;
 type Tab = typeof tabs[number]["id"];
 type Operation = "save" | "reset";
@@ -53,11 +55,11 @@ function SecretField({ id, field, configured, mask, edit, busy, onChange, error 
   // a no-op unless the user chooses the explicit clear action. While focused,
   // keep the mask out of the editable value so it can't be partially replaced.
   const value = typeof edit === "string" ? edit : configured && !focused ? mask : "";
-  return <div className="settings-secret">
+  return <div className={field.wide ? "settings-secret settings-field-wide" : "settings-secret"}>
     <Input id={id} name={field.key} label={field.label} type="password" value={value} readOnly={busy}
       placeholder={configured && edit === undefined && focused ? mask : undefined}
       classNames={fieldClasses} autoComplete="new-password" autoCapitalize="off" spellCheck={false} error={error}
-      aria-describedby={[configured ? `${id}-state` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined}
+      aria-describedby={[configured ? `${id}-state` : "", field.hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
       onChange={(text) => onChange(text.trim() && text !== mask ? text : undefined)} />
     {configured && <div className="settings-secret-state">
@@ -70,6 +72,7 @@ function SecretField({ id, field, configured, mask, edit, busy, onChange, error 
         {clearing ? "撤销清除" : "清除"}
       </Button>
     </div>}
+    {field.hint && <p className="settings-field-hint" id={`${id}-help`}>{field.hint}</p>}
   </div>;
 }
 
@@ -81,7 +84,7 @@ function Field({ section, field, editor }: { section: SettingsSection; field: Se
   const value = edit ?? saved[field.key];
   const error = issue?.section === section && issue.key === field.key ? issue.message : undefined;
   const set = (next?: SettingValue) => change(section, field, next);
-  if (field.when && (edits[section]?.mode ?? saved.mode) !== field.when) return null;
+  if (!isSettingFieldVisible(field, saved, edits[section])) return null;
   if (field.kind === "secret") {
     return <SecretField id={id} field={field} configured={saved[`has_${field.key}`] === true}
       edit={edit} mask={view.secret_mask} busy={busy} onChange={set} error={error} />;
@@ -95,7 +98,8 @@ function Field({ section, field, editor }: { section: SettingsSection; field: Se
 
   const describedBy = [field.hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined;
   const presets = field.kind === "text" ? field.presets : undefined;
-  return <div className={presets ? "settings-field settings-field-wide" : "settings-field"}>
+  const wide = field.wide || presets || field.kind === "textarea";
+  return <div className={wide ? "settings-field settings-field-wide" : "settings-field"}>
     {field.kind === "select" ? <label className="settings-select">
       <span className="settings-field-label">{field.label}</span>
       <span className="info-select">
@@ -106,14 +110,21 @@ function Field({ section, field, editor }: { section: SettingsSection; field: Se
         <ChevronDown size={15} aria-hidden="true" />
       </span>
       {error && <span className="field-error" id={`${id}-error`} role="alert">{error}</span>}
-    </label> : <Input id={id} name={field.key} label={field.label} value={String(value)} readOnly={busy}
+    </label> : field.kind === "textarea" ? <>
+      <label className="settings-field-label" htmlFor={id}>{field.label}</label>
+      <textarea id={id} name={field.key} className="settings-input-surface settings-input-text" rows={3}
+        value={String(value ?? "")} placeholder={field.placeholder} readOnly={busy}
+        autoComplete="off" autoCapitalize="off" spellCheck={false}
+        aria-invalid={!!error || undefined} aria-describedby={describedBy} onChange={(event) => set(event.target.value)} />
+      {error && <span className="field-error" id={`${id}-error`} role="alert">{error}</span>}
+    </> : <Input id={id} name={field.key} label={field.label} value={String(value ?? "")} readOnly={busy}
       classNames={fieldClasses} autoComplete="off" autoCapitalize="off" spellCheck={false}
       error={error} aria-describedby={describedBy} onChange={set}
       {...(field.kind === "number"
         ? { type: "number", min: field.min, max: field.max, step: field.integer ? 1 : "any", inputMode: field.integer ? "numeric" as const : "decimal" as const }
         : { placeholder: field.kind === "text" ? field.placeholder : undefined })} />}
     {field.hint && <p className="settings-field-hint" id={`${id}-help`}>{field.hint}</p>}
-    {presets && <div className="settings-presets" role="group" aria-label="音色预设">
+    {presets && <div className="settings-presets" role="group" aria-label={`${field.label}预设`}>
       {presets.map((preset) => <Button key={preset} variant="outline" size="sm" className="settings-preset"
         aria-pressed={value === preset} disabled={busy} onClick={() => set(preset)}>{preset}</Button>)}
     </div>}
@@ -135,6 +146,86 @@ function SettingsPanel({ id, title, icon: Icon, children }: {
     <div className="section-heading"><Icon size={19} aria-hidden="true" /><h2 id={id}>{title}</h2></div>
     {children}
   </section>;
+}
+
+type TtsPreview = { audioUrl: string; summary: string } | { error: string; authFailed?: boolean };
+
+function TtsPanel({ api, editor }: { api: ConsoleApi; editor: Editor }) {
+  const { view, edits, busy } = editor;
+  const provider = (edits.voice?.tts_provider ?? readSection(view, "voice").tts_provider) as TtsProvider;
+  const [text, setText] = useState(defaultTtsTestText);
+  const [testing, setTesting] = useState(false);
+  const [preview, setPreview] = useState<TtsPreview>();
+  const revision = useRef(0);
+  const clearPreview = useCallback(() => {
+    revision.current += 1;
+    setPreview(undefined);
+  }, []);
+  useEffect(clearPreview, [view.voice, clearPreview]);
+
+  const ttsEditor: Editor = { ...editor, change(section, field, value) {
+    editor.change(section, field, value);
+    clearPreview();
+  } };
+
+  async function test() {
+    if (busy || testing) return;
+    const currentRevision = revision.current;
+    setTesting(true);
+    setPreview(undefined);
+    try {
+      const result = await api.testTts({ text: text.trim() || defaultTtsTestText, voice: ttsPreviewVoice(view, edits.voice) });
+      if (currentRevision !== revision.current) return;
+      if (!result.ok) {
+        setPreview({ error: result.error || (result.auth_failed ? "请检查 TTS API Key。" : "试听测试失败，请重试。"), authFailed: result.auth_failed });
+        return;
+      }
+      const audioUrl = api.mediaUrl(result.audio_url);
+      if (!audioUrl) {
+        setPreview({ error: "未收到可播放的试听音频，请重试。" });
+        return;
+      }
+      const summary = [
+        ttsProviderLabels[result.provider], result.model, `${result.duration_ms}\u00a0ms`,
+        result.size_bytes == null ? "" : fileSize(result.size_bytes).replace(" ", "\u00a0"),
+      ].filter(Boolean).join(" ·\u00a0");
+      setPreview({ audioUrl, summary });
+    } catch (failure) {
+      if (currentRevision === revision.current) setPreview({ error: errorText(failure, "试听测试失败，请重试。") });
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  const TestIcon = testing ? LoaderCircle : Volume2;
+  const audio = preview && "audioUrl" in preview ? preview : undefined;
+  return <SettingsPanel id="settings-tts-title" title="语音合成 · TTS" icon={Volume2}>
+    <Fields section="voice" editor={ttsEditor} fields={ttsFieldsFor(provider)} />
+    <div className="settings-tts-test" role="group" aria-label="语音合成试听">
+      <div className="settings-tts-test-controls">
+        <Input className="settings-tts-test-input" classNames={fieldClasses} label="试听文本" value={text}
+          placeholder={defaultTtsTestText} onChange={(value) => { setText(value); clearPreview(); }}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            void test();
+          }} />
+        <Button type="button" variant="outline" size="sm" className="action-button" disabled={busy || testing}
+          aria-busy={testing} onClick={() => void test()}>
+          <TestIcon size={15} className={testing ? "motion-safe:animate-spin" : ""} aria-hidden="true" />试听测试
+        </Button>
+      </div>
+      <p className={audio ? "settings-tts-test-success" : "sr-only"} role="status">
+        {audio ? <><CircleCheck size={16} aria-hidden="true" /><span>{audio.summary}</span></>
+          : testing ? "正在生成试听音频" : null}
+      </p>
+      {preview && "error" in preview && <Trouble>
+        {preview.authFailed && <strong>TTS 鉴权失败 · </strong>}{preview.error}
+      </Trouble>}
+      {audio && <audio controls preload="metadata" src={audio.audioUrl} aria-label="试听音频"
+        onError={() => setPreview({ error: "试听音频加载失败，请重新试听。" })} />}
+    </div>
+  </SettingsPanel>;
 }
 
 function WebhookAddress({ path, notify }: { path: string; notify: Notify }) {
@@ -249,7 +340,7 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy || !dirty) return;
+    if (!view || busy || !dirty) return;
     setRequestError("");
     const { patch, issue: invalid } = settingsPatch(edits);
     if (invalid) { showIssue(invalid); return; }
@@ -265,10 +356,16 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
     } catch (failure) {
       const message = errorText(failure, "保存设置失败，请重试。");
       const match = /\b([a-z_]+)\.([a-z_]+)\b/.exec(message);
-      if (match && isSettingsSection(match[1]) && settingsFields[match[1]].some(({ key }) => key === match[2])) {
-        showIssue({ section: match[1], key: match[2], message });
-        notify({ title: "保存设置失败", status: "error" });
-      } else report(message, "保存设置失败");
+      if (match && isSettingsSection(match[1])) {
+        const section = match[1];
+        const field = settingsFields[section].find(({ key }) => key === match[2]);
+        if (field && isSettingFieldVisible(field, readSection(view, section), edits[section])) {
+          showIssue({ section, key: field.key, message });
+          notify({ title: "保存设置失败", status: "error" });
+          return;
+        }
+      }
+      report(message, "保存设置失败");
     } finally {
       setOperation(undefined);
     }
@@ -356,7 +453,7 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
       <TabsContent value="voice" className="settings-tab-panel">
         {tab === "voice" && <div className="settings-section-grid">
           <SettingsPanel id="settings-stt-title" title="语音识别 · STT" icon={Mic}><Fields section="voice" editor={editor} fields={sttFields} /></SettingsPanel>
-          <SettingsPanel id="settings-tts-title" title="Edge TTS" icon={Volume2}><Fields section="voice" editor={editor} fields={ttsFields} /></SettingsPanel>
+          <TtsPanel api={api} editor={editor} />
         </div>}
       </TabsContent>
       <TabsContent value="muse" className="settings-tab-panel">

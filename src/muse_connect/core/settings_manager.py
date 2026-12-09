@@ -11,6 +11,12 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from muse_connect.config import Settings
+from muse_connect.media.tts import (
+    SUPPORTED_TTS_PROVIDERS,
+    parse_tts_custom_body,
+    parse_tts_custom_headers,
+    validate_tts_url,
+)
 from muse_connect.models import IM_CHANNELS, VoiceMode
 from muse_connect.store import StateStore
 
@@ -63,9 +69,17 @@ _SECTION_FIELDS = {
             "stt_api_key",
             "stt_model",
             "stt_language",
+            "tts_provider",
+            "tts_api_base_url",
+            "tts_api_key",
+            "tts_model",
+            "tts_language",
             "tts_voice",
             "tts_rate",
             "tts_default_mode",
+            "tts_cartesia_version",
+            "tts_custom_headers",
+            "tts_custom_body",
         )
     },
     "muse": _prefixed(
@@ -99,6 +113,7 @@ _SECRET_FIELDS = {
     "dingtalk_client_secret",
     "discord_bot_token",
     "stt_api_key",
+    "tts_api_key",
 }
 _WEBHOOK_PATHS = {"qq_bot": "/webhooks/qq-bot", "feishu": "/webhooks/feishu"}
 _CHOICES = {
@@ -107,6 +122,7 @@ _CHOICES = {
     "telegram_parse_mode": ("HTML", "PLAIN"),
     "feishu_mode": ("long_connection", "webhook"),
     "feishu_domain": ("feishu", "lark"),
+    "tts_provider": SUPPORTED_TTS_PROVIDERS,
     "tts_default_mode": tuple(mode.value for mode in VoiceMode),
     "acp_default_mode": ("local_coding", "cloud_muse"),
     "acp_approval_mode": ("ask", "read_only", "auto"),
@@ -148,6 +164,12 @@ def _validate_value(attr: str, value: Any) -> Any:
         raise ValueError(f"{label} 须为字符串。")
     if attr == "update_check_repo" and not _REPO_PATTERN.fullmatch(value):
         raise ValueError("update.repo 须为 owner/repo 格式，仅使用字母、数字、点、下划线或连字符。")
+    if attr == "tts_api_base_url" and value:
+        validate_tts_url(value)
+    elif attr == "tts_custom_headers":
+        parse_tts_custom_headers(value)
+    elif attr == "tts_custom_body":
+        parse_tts_custom_body(value)
     return value
 
 
@@ -171,7 +193,7 @@ def _validate_onebot_connection(values: dict[str, Any]) -> None:
     raise ValueError("启用 QQ 正向连接时，qq.forward_ws_url 须为有效的 ws:// 或 wss:// 地址。")
 
 
-def _section_patch(section: str, payload: Any) -> dict[str, Any]:
+def _section_patch(section: str, payload: Any, *, preview: bool = False) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError(f"{section} 设置须为对象。")
     fields = _SECTION_FIELDS[section]
@@ -184,10 +206,21 @@ def _section_patch(section: str, payload: Any) -> dict[str, Any]:
                 continue
             if key == "webhook_path" and section in _WEBHOOK_PATHS:
                 continue
+            if preview:
+                raise ValueError(f"{section} 包含未知设置字段。")
             raise ValueError(f"未知设置字段：{section}.{key}。")
         if attr in _SECRET_FIELDS and value == SECRET_MASK:
             continue
-        patch[attr] = _validate_value(attr, value)
+        value = _validate_value(attr, value)
+        if attr == "tts_api_key" and not preview and not value.strip():
+            continue
+        patch[attr] = value
+    if section == "voice" and "clear_tts_api_key" in payload:
+        clear = payload["clear_tts_api_key"]
+        if not isinstance(clear, bool):
+            raise ValueError("voice.clear_tts_api_key 须为布尔值。")
+        if clear:
+            patch["tts_api_key"] = ""
     return patch
 
 
@@ -276,9 +309,15 @@ class RuntimeSettingsManager:
             },
         }
 
+    def voice_candidate(self, draft: dict[str, Any]) -> Settings:
+        """Validate a voice draft without mutating live or persisted settings."""
+        return self.settings.model_copy(update=_section_patch("voice", draft, preview=True))
+
     async def _commit(
         self, store: StateStore, values: dict[str, Any]
     ) -> tuple[dict[str, Any], list[str]]:
+        if values["tts_provider"].strip().lower() == "custom":
+            validate_tts_url(values["tts_api_base_url"], custom=True)
         overrides = {
             attr: value for attr, value in values.items() if value != self._env_snapshot[attr]
         }

@@ -1,18 +1,21 @@
 import { imPlatforms, isImChannel } from "./channels";
-import type { ImChannel, SettingsView } from "./contracts";
+import type { ImChannel, SettingsView, TtsProvider } from "./contracts";
 
 type SettingsSections = SettingsView["channels"] & Pick<SettingsView, "voice" | "muse" | "acp" | "update">;
 export type SettingsSection = keyof SettingsSections;
 export type SettingValue = string | boolean;
 export type SettingsEdits = Partial<Record<SettingsSection, Record<string, SettingValue>>>;
+type SettingValues = Record<string, string | boolean | number>;
 
 export type SettingField<Key extends string = string> = {
   key: Key;
   label: string;
   hint?: string;
-  when?: "forward" | "webhook";
+  wide?: boolean;
+  when?: "forward" | "webhook" | { field: string; values: readonly string[] };
 } & (
   | { kind: "text"; placeholder?: string; presets?: readonly string[] }
+  | { kind: "textarea"; placeholder?: string }
   | { kind: "secret" | "switch" }
   | { kind: "select"; options: ReadonlyArray<readonly [value: string, label: string]> }
   | { kind: "number"; min: number; max: number; integer?: boolean }
@@ -23,6 +26,87 @@ export const accessFields = [
   { key: "allowed_users", label: "允许的用户 ID", kind: "text" },
   { key: "allowed_groups", label: "允许的群组 ID", kind: "text" },
 ] as const;
+
+export const ttsProviderLabels = {
+  edge: "Edge TTS",
+  cartesia: "Cartesia",
+  openai: "OpenAI 兼容",
+  elevenlabs: "ElevenLabs",
+  custom: "自定义 TTS",
+} satisfies Record<TtsProvider, string>;
+
+const ttsProviderOptions = [
+  ["edge", "Edge TTS（免费内置）"],
+  ["cartesia", "Cartesia（Sonic）"],
+  ["openai", "OpenAI 兼容（OpenAI / Kokoro / CosyVoice / NewAPI）"],
+  ["elevenlabs", "ElevenLabs"],
+  ["custom", "自定义 HTTP TTS（Fish Audio / GPT-SoVITS / 任意接口）"],
+] as const satisfies ReadonlyArray<readonly [TtsProvider, string]>;
+
+const remoteTts = {
+  field: "tts_provider",
+  values: ttsProviderOptions.filter(([provider]) => provider !== "edge").map(([provider]) => provider),
+};
+const customTts = { field: "tts_provider", values: ["custom"] } as const;
+const ttsFields = [
+  { key: "tts_provider", label: "提供方", kind: "select", options: ttsProviderOptions, wide: true },
+  { key: "tts_api_base_url", label: "TTS API 地址", kind: "text", when: remoteTts, wide: true },
+  { key: "tts_api_key", label: "TTS API Key", kind: "secret", when: remoteTts, wide: true },
+  { key: "tts_model", label: "合成模型", kind: "text", when: remoteTts },
+  { key: "tts_voice", label: "音色", kind: "text" },
+  { key: "tts_language", label: "合成语言", kind: "text", when: { field: "tts_provider", values: ["cartesia", "elevenlabs", "custom"] },
+    placeholder: "zh", hint: "可选语言代码，例如 zh、en、ja。" },
+  { key: "tts_cartesia_version", label: "Cartesia API 版本", kind: "text",
+    when: { field: "tts_provider", values: ["cartesia"] }, placeholder: "2026-08-14" },
+  { key: "tts_default_mode", label: "默认回复方式", kind: "select",
+    options: [["auto", "跟随语音输入"], ["on", "始终发送语音"], ["off", "仅发送文字"]] },
+  { key: "tts_rate", label: "语速", kind: "text", when: { field: "tts_provider", values: ["edge", "openai", "custom"] },
+    placeholder: "+0%", hint: "Edge 支持 +10%/-10%；OpenAI/自定义会自动换算为倍速（也可直接填 1.2）。" },
+  { key: "tts_custom_headers", label: "自定义请求头（JSON）", kind: "textarea", when: customTts,
+    placeholder: '{"X-API-Key": "{{api_key}}"}', hint: "可选 JSON 对象，支持 {{api_key}} 占位符。" },
+  { key: "tts_custom_body", label: "自定义请求体模板（JSON）", kind: "textarea", when: customTts,
+    placeholder: '{"text": "{{text}}", "voice": "{{voice}}", "format": "mp3"}',
+    hint: "支持 {{text}}、{{voice}}、{{model}}、{{language}}、{{rate}}、{{speed}}、{{api_key}} 占位符；留空使用默认结构。" },
+] as const satisfies readonly SettingField<keyof SettingsView["voice"]>[];
+
+type TtsFieldPresentation = {
+  label?: string;
+  hint?: string;
+  placeholder?: string;
+  presets?: readonly string[];
+  wide?: boolean;
+};
+const ttsFieldOverrides: Record<TtsProvider, Partial<Record<typeof ttsFields[number]["key"], TtsFieldPresentation>>> = {
+  edge: {
+    tts_voice: { presets: ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "en-US-JennyNeural"] },
+  },
+  cartesia: {
+    tts_api_base_url: { placeholder: "https://api.cartesia.ai", hint: "留空走官方地址。" },
+    tts_api_key: { hint: "留空时将自动回退至免费 Edge TTS；配置后通过 Authorization Bearer 鉴权。" },
+    tts_model: { placeholder: "sonic-3.6", presets: ["sonic-3.6", "sonic-3.5", "sonic-2"] },
+    tts_voice: { label: "音色 ID（Voice ID）", placeholder: "例如 db6b0ed5-d5d3-463d-ae85-518a07d3c2b4", wide: true },
+  },
+  openai: {
+    tts_api_base_url: { placeholder: "https://api.openai.com/v1", hint: "可填本地 Kokoro 或 NewAPI 地址。" },
+    tts_model: { placeholder: "tts-1", presets: ["tts-1", "tts-1-hd", "gpt-4o-mini-tts"] },
+    tts_voice: { presets: ["alloy", "nova", "shimmer", "coral", "sage"] },
+  },
+  elevenlabs: {
+    tts_api_base_url: { placeholder: "https://api.elevenlabs.io", hint: "留空走官方地址。" },
+    tts_model: { placeholder: "eleven_multilingual_v2", presets: ["eleven_multilingual_v2", "eleven_flash_v2_5"] },
+    tts_voice: { label: "音色 ID（Voice ID）" },
+  },
+  custom: {
+    tts_api_base_url: { placeholder: "https://api.fish.audio/v1/tts", hint: "填写完整 POST 地址。" },
+    tts_api_key: { hint: "可选；可在自定义请求头/请求体中用 {{api_key}} 引用。" },
+    tts_model: { placeholder: "可选" },
+    tts_voice: { label: "音色 / 参考 ID", hint: "请求体模板中的 {{voice}} 取此值。" },
+  },
+};
+
+export function ttsFieldsFor(provider: TtsProvider): readonly SettingField[] {
+  return ttsFields.map((field) => ({ ...field, ...ttsFieldOverrides[provider][field.key] }));
+}
 
 export const settingsFields = {
   qq: [
@@ -62,9 +146,7 @@ export const settingsFields = {
     { key: "stt_api_key", label: "STT API Key", kind: "secret" },
     { key: "stt_model", label: "识别模型", kind: "text" },
     { key: "stt_language", label: "识别语言", kind: "text", placeholder: "zh" },
-    { key: "tts_voice", label: "音色", kind: "text", presets: ["zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural", "en-US-JennyNeural"] },
-    { key: "tts_rate", label: "语速", kind: "text", placeholder: "+0%" },
-    { key: "tts_default_mode", label: "默认回复方式", kind: "select", options: [["auto", "跟随语音输入"], ["on", "始终发送语音"], ["off", "仅发送文字"]] },
+    ...ttsFields,
   ],
   muse: [
     { key: "watch_interval_sec", label: "轮询间隔（秒）", kind: "number", min: 0.5, max: 60, hint: "每隔多久检查一次 Muse 主动消息。" },
@@ -96,8 +178,28 @@ export function settingsSectionLabel(section: string) {
   return Object.hasOwn(sectionLabels, section) ? sectionLabels[section as keyof typeof sectionLabels] : section;
 }
 
-export function readSection(view: SettingsView, section: SettingsSection): Record<string, string | boolean | number> {
+export function readSection(view: SettingsView, section: SettingsSection): SettingValues {
+  if (section === "voice" && view.voice.tts_provider === undefined) return { ...view.voice, tts_provider: "edge" };
   return isImChannel(section) ? view.channels[section] : view[section];
+}
+
+export function isSettingFieldVisible({ when }: SettingField, saved: SettingValues, edits?: Record<string, SettingValue>) {
+  if (when === undefined) return true;
+  if (typeof when === "string") return (edits?.mode ?? saved.mode) === when;
+  const value = edits?.[when.field] ?? saved[when.field];
+  return typeof value === "string" && when.values.includes(value);
+}
+
+export function ttsPreviewVoice(view: SettingsView, edits?: SettingsEdits["voice"]): SettingValues {
+  const saved = readSection(view, "voice");
+  const voice: SettingValues = {};
+  for (const field of ttsFields) {
+    if (!isSettingFieldVisible(field, saved, edits)) continue;
+    // Omitting an untouched secret lets the server use its stored value.
+    const value = edits?.[field.key] ?? (field.kind === "secret" ? undefined : saved[field.key]);
+    if (value !== undefined) voice[field.key] = value;
+  }
+  return voice;
 }
 
 export interface SettingIssue {
@@ -119,6 +221,8 @@ export function settingsPatch(edits: SettingsEdits): { patch: Record<string, unk
           return { patch, issue: { section, key, message: `请输入 ${field.min} 至 ${field.max} 之间的${field.integer ? "整数" : "数值"}。` } };
         }
         delta[key] = number;
+      } else if (section === "voice" && key === "tts_api_key" && value === "") {
+        delta.clear_tts_api_key = true;
       } else delta[key] = value;
     }
     if (isImChannel(section)) channels[section] = delta;

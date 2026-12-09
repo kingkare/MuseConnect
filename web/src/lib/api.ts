@@ -3,7 +3,7 @@ import type {
   MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage, MuseReply,
   MuseSearchHit, MuseSession, MuseTaskInfo, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
   PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, SettingsUpdateResponse,
-  SettingsView, Status, TelegramSyncCommandsResponse, UpdateCheckResult,
+  SettingsView, Status, TelegramSyncCommandsResponse, TTSTestResponse, UpdateCheckResult,
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
@@ -76,6 +76,7 @@ export function createApi(token: string) {
     getSettings: (signal?: AbortSignal) => get<SettingsView>("/api/settings", signal),
     updateSettings: (patch: Record<string, unknown>) => put<SettingsUpdateResponse>("/api/settings", patch),
     resetSettings: (section?: string) => post<SettingsUpdateResponse>("/api/settings/reset", section === undefined ? {} : { section }),
+    testTts: (body?: { text?: string; voice?: Record<string, unknown> }) => post<TTSTestResponse>("/api/settings/tts/test", body ?? {}),
     getAbout: (signal?: AbortSignal) => get<AboutInfo>("/api/system/about", signal),
     checkUpdate: (force = false, signal?: AbortSignal) => get<UpdateCheckResult>(
       `/api/system/update-check?force=${force ? "true" : "false"}`, signal),

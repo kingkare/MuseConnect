@@ -207,6 +207,9 @@ def test_status_reports_live_config_pending_approvals_and_bindings(
         "media": {
             "stt_configured": False,
             "stt_model": "whisper-1",
+            "tts_provider": "edge",
+            "tts_configured": False,
+            "tts_model": "",
             "tts_voice": "zh-CN-XiaoxiaoNeural",
             "tts_default_mode": "auto",
             "ffmpeg_available": bool(shutil.which("ffmpeg")),
