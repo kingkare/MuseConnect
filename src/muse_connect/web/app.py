@@ -644,6 +644,40 @@ def create_app(
             "files": await context.muse.list_session_files(session_id=session_id, limit=limit),
         }
 
+    @api.post("/info/files/upload")
+    async def upload_info_files(request: Request) -> dict[str, Any]:
+        content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        if content_type != "multipart/form-data":
+            raise HTTPException(415, "请使用 multipart/form-data 上传文件。")
+        async with request.form() as form:
+            files = form.getlist("files")
+            if not files or any(not isinstance(file, UploadFile) for file in files):
+                raise HTTPException(400, "请选择要上传的文件。")
+            saved = await run_in_threadpool(_save_uploads, files, settings.media_dir)
+        media_dir = settings.media_dir.resolve()
+        uploaded = []
+        for item in saved:
+            if not item.local_path:
+                continue
+            path = Path(item.local_path)
+            info = await context.muse.upload_file(
+                path, item.filename, mime_type=item.mime_type
+            )
+            if info.url is None and path.resolve().parent == media_dir:
+                info = info.model_copy(
+                    update={"url": "/api/media/" + quote(path.name, safe="")}
+                )
+            uploaded.append(info)
+        await context.store.record_activity(
+            level="success",
+            kind="media",
+            title="已上传文件至 Muse 工作区",
+            detail="、".join(file.filename for file in uploaded[:5]),
+            channel="web",
+            metadata={"count": len(uploaded)},
+        )
+        return {"files": [file.model_dump(mode="json") for file in uploaded]}
+
     @api.get("/info/search")
     async def info_search(
         q: str = Query(""),

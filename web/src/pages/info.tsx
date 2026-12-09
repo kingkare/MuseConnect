@@ -1,9 +1,9 @@
 import { useCallback, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
 import {
-  Activity, ArrowUpRight, ChevronDown, Clock3, Download, FileText, FolderOpen, KeyRound, Mail,
-  MessagesSquare, Network, Plug, RefreshCw, Search, Server, Target, UserRound,
+  Activity, ArrowUpRight, Check, ChevronDown, Clock3, Copy, Download, FileText, FolderOpen, KeyRound, Mail,
+  MessagesSquare, Network, Plug, RefreshCw, Search, Server, Target, Upload, UserRound,
 } from "lucide-react";
-import { Badge, Busy, EmptyState, PageHeading, Trouble } from "@/components/console/primitives";
+import { Badge, Busy, EmptyState, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import { Button, ButtonLink, type ButtonLinkProps } from "@/components/motion/button/base";
 import { Input } from "@/components/motion/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
@@ -272,8 +272,29 @@ function FileAction({ file, api }: { file: MuseFileInfo; api: ConsoleApi }) {
   </ButtonLink>;
 }
 
+function CopyRefButton({ sourceRef }: { sourceRef: string }) {
+  const [copied, setCopied] = useState(false);
+  if (!sourceRef) return null;
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(sourceRef);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      /* clipboard may be unavailable in non-HTTPS contexts */
+    }
+  }
+  return (
+    <Button size="sm" variant="ghost" className="action-button" onClick={() => void copy()}
+      aria-label={`复制路径 ${sourceRef}`} title={sourceRef}>
+      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+      {copied ? "已复制" : "复制路径"}
+    </Button>
+  );
+}
+
 function SessionFiles({ items, api }: { items: MuseFileInfo[]; api: ConsoleApi }) {
-  if (!items.length) return <EmptyState icon={<FolderOpen size={22} />} title="此会话暂无生成文件" />;
+  if (!items.length) return <EmptyState icon={<FolderOpen size={22} />} title="此会话暂无文件">可点击上方「上传文件」直接上传到 Muse 工作区。</EmptyState>;
   return (
     <ul className="panel info-list info-record-list">
       {items.map((file, index) => (
@@ -283,10 +304,15 @@ function SessionFiles({ items, api }: { items: MuseFileInfo[]; api: ConsoleApi }
             <h2>{file.filename}</h2>
             <div className="info-file-meta">
               <Badge>{fileKinds[file.kind]}</Badge>
-              <span className="technical">#{file.seq}</span>
+              {file.seq > 0
+                ? <span className="technical">#{file.seq}</span>
+                : <span className="technical" title={file.source_ref}>{file.source_ref || "工作区已上传"}</span>}
             </div>
           </div>
-          <FileAction file={file} api={api} />
+          <div className="info-file-actions">
+            <CopyRefButton sourceRef={file.source_ref} />
+            <FileAction file={file} api={api} />
+          </div>
         </li>
       ))}
     </ul>
@@ -328,12 +354,16 @@ function SearchMatches({ hits, query, go }: { hits: MuseSearchHit[]; query: stri
   );
 }
 
-export function InfoPage({ api, go }: { api: ConsoleApi; go: Navigate }) {
+export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; notify?: Notify }) {
   const overview = useResource(api.infoOverview);
   const [tab, setTab] = useState<InfoTab>("tasks");
   const [visited, setVisited] = useState(() => new Set<InfoTab>(["tasks"]));
   const [connectedOnly, setConnectedOnly] = useState(true);
   const [fileSession, setFileSession] = useState<SessionId>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
+  const [uploadedFiles, setUploadedFiles] = useState<MuseFileInfo[]>([]);
+  const filePicker = useRef<HTMLInputElement>(null);
   const [draft, setDraft] = useState("");
   const [query, setQuery] = useState("");
   const [searchError, setSearchError] = useState("");
@@ -367,6 +397,29 @@ export function InfoPage({ api, go }: { api: ConsoleApi; go: Navigate }) {
     if (!canQuery) return;
     void active.refresh();
     if (tab === "files") void sessions.refresh();
+  }
+
+  async function handleUploadFiles(selected: File[]) {
+    if (!selected.length || uploading) return;
+    setUploading(true);
+    setUploadError("");
+    try {
+      const { files: added } = await api.uploadFiles(selected);
+      setUploadedFiles((previous) => {
+        const seen = new Set(added.map((item) => item.source_ref || item.filename));
+        return [...added, ...previous.filter((item) => !seen.has(item.source_ref || item.filename))];
+      });
+      notify?.({
+        title: `已上传 ${added.length} 个文件到 Muse 工作区`,
+        description: added.map((item) => item.filename).slice(0, 3).join("、"),
+        status: "success",
+      });
+      void files.refresh();
+    } catch (error) {
+      setUploadError(errorText(error, "上传文件失败，请稍后重试。"));
+    } finally {
+      setUploading(false);
+    }
   }
 
   function submitSearch(event: FormEvent<HTMLFormElement>) {
@@ -411,7 +464,7 @@ export function InfoPage({ api, go }: { api: ConsoleApi; go: Navigate }) {
       case "files": {
         const result = files.data?.session_id === fileSession ? files.data : undefined;
         return <>
-          <div className="info-toolbar">
+          <div className="info-toolbar info-files-toolbar">
             <label className="info-session-picker">
               <span>会话</span>
               <span className="info-select">
@@ -427,12 +480,31 @@ export function InfoPage({ api, go }: { api: ConsoleApi; go: Navigate }) {
                 <ChevronDown size={14} aria-hidden="true" />
               </span>
             </label>
+            <input ref={filePicker} type="file" multiple hidden aria-label="上传文件到 Muse 工作区"
+              onChange={(event) => {
+                const picked = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = "";
+                if (picked.length) void handleUploadFiles(picked);
+              }} />
+            <Button size="sm" variant="outline" className="action-button info-upload-btn"
+              disabled={uploading} aria-busy={uploading} onClick={() => filePicker.current?.click()}>
+              <Upload size={14} aria-hidden="true" />
+              {uploading ? "正在上传…" : "上传文件"}
+            </Button>
           </div>
+          {uploadError && <Trouble>{uploadError}</Trouble>}
           {!!sessions.error && <Trouble retry={() => void sessions.refresh()}>
             {errorText(sessions.error, "读取会话列表失败。")}
           </Trouble>}
           <InfoResults resource={{ ...files, data: result }} name="会话文件">
-            {({ files: items }) => <SessionFiles items={items} api={api} />}
+            {({ files: items }) => {
+              const existingRefs = new Set(items.map((item) => item.source_ref).filter(Boolean));
+              const merged = [
+                ...uploadedFiles.filter((item) => !item.source_ref || !existingRefs.has(item.source_ref)),
+                ...items,
+              ];
+              return <SessionFiles items={merged} api={api} />;
+            }}
           </InfoResults>
         </>;
       }

@@ -57,11 +57,16 @@ from muse_connect.muse.base import (
     ProgressCallback,
 )
 from muse_connect.muse.media import (
+    _MAX_UPLOAD_FILE_BYTES,
     _basename,
     _kind,
+    _read_file_head,
     attachment_resources,
+    build_workspace_upload_path,
     extract_attachments_from_event,
     prepare_outbound_items,
+    sniff_image_mime,
+    upload_workspace_file,
 )
 from muse_connect.proxy import ProxyManager, ProxyRequiredError, ProxyValidationError
 
@@ -1372,3 +1377,39 @@ class MuseGateway(MuseClient):
             return files
 
         return await self._rpc("读取会话文件", fetch)
+
+    async def upload_file(
+        self,
+        local_path: Path,
+        filename: str,
+        *,
+        mime_type: str = "application/octet-stream",
+    ) -> MuseFileInfo:
+        if not local_path.is_file():
+            raise MuseGatewayError("待上传的文件不存在。")
+        size, head = await asyncio.to_thread(_read_file_head, local_path)
+        if size > _MAX_UPLOAD_FILE_BYTES:
+            raise MuseGatewayError("文件超过 100 MiB 上传上限。")
+        safe_name = " ".join(_basename(filename or local_path.name).split()) or local_path.name
+        resolved_mime = (
+            sniff_image_mime(head)
+            or (
+                mime_type.partition(";")[0].strip().lower()
+                if mime_type and mime_type != "application/octet-stream"
+                else ""
+            )
+            or mimetypes.guess_type(safe_name)[0]
+            or "application/octet-stream"
+        )
+        dest = build_workspace_upload_path(safe_name)
+        uploaded_path = await upload_workspace_file(
+            self, dest, local_path=local_path, size_bytes=size
+        )
+        return MuseFileInfo(
+            filename=safe_name,
+            kind=_kind(resolved_mime, "file"),
+            mime_type=resolved_mime,
+            source_ref=f"sandbox://{uploaded_path}",
+            seq=0,
+            url=None,
+        )

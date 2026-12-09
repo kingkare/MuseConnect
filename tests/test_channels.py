@@ -381,6 +381,119 @@ async def test_onebot_reads_echoes_while_processing_inbound_voice(tmp_path):
         assert Path(message.attachments[1].local_path).read_bytes() == b"notes"
 
 
+async def test_onebot_offline_file_notice_and_dedupe_and_url_fallbacks(tmp_path, monkeypatch):
+    downloads = []
+
+    async def respond(request):
+        downloads.append(str(request.url))
+        if request.url.path == "/offline.pdf":
+            return httpx.Response(
+                200, content=b"%PDF-offline", headers={"content-type": "application/pdf"}
+            )
+        if request.url.path == "/private.docx":
+            return httpx.Response(200, content=b"private-docx-body")
+        if request.url.path == "/group.zip":
+            return httpx.Response(200, content=b"PK-group-zip")
+        if request.url.path == "/clip.mp4":
+            return httpx.Response(
+                200, content=b"mp4-bytes", headers={"content-type": "video/mp4"}
+            )
+        return httpx.Response(404)
+
+    _mock_http(monkeypatch, respond)
+    adapter = OneBotV11Adapter(_settings(tmp_path, ONEBOT_ACCESS_TOKEN="tok"))
+    messages = asyncio.Queue()
+    adapter.set_inbound_handler(messages.put)
+
+    # Use a remote peer so allow_local=False (simulating separate LLBot & MuseConnect containers).
+    remote = _Socket(
+        headers={"Authorization": "Bearer tok", "X-Self-ID": "99"},
+        peer="172.18.0.5",
+    )
+    async with _reverse(adapter, remote) as socket:
+        # 1) Private offline_file notice + duplicate companion [CQ:file] message.
+        socket.feed(
+            {
+                "post_type": "notice",
+                "notice_type": "offline_file",
+                "self_id": 99,
+                "user_id": 21,
+                "file": {
+                    "name": "offline.pdf",
+                    "size": 12,
+                    "url": "https://cdn.example/offline.pdf",
+                },
+            }
+        )
+        notice_msg = await asyncio.wait_for(messages.get(), 2)
+        assert notice_msg.scope == ChatScope.PRIVATE and notice_msg.chat_id == "21"
+        assert len(notice_msg.attachments) == 1
+        assert notice_msg.attachments[0].kind == AttachmentKind.FILE
+        assert notice_msg.attachments[0].filename == "offline.pdf"
+        assert Path(notice_msg.attachments[0].local_path).read_bytes() == b"%PDF-offline"
+
+        # Companion message for the exact same private file should be deduplicated.
+        socket.feed(
+            _qq_inbound(
+                [
+                    {
+                        "type": "file",
+                        "data": {
+                            "name": "offline.pdf",
+                            "url": "https://cdn.example/offline.pdf",
+                        },
+                    }
+                ],
+                message_id=90,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert messages.empty()
+
+        # 2) Private file where get_file returns unreadable container path -> falls back to get_private_file_url.
+        socket.feed(
+            _qq_inbound(
+                [{"type": "file", "data": {"file_id": "priv-f1", "name": "private.docx"}}],
+                message_id=91,
+            )
+        )
+        req1 = await socket.request()
+        assert req1["action"] == "get_file" and req1["params"] == {"file_id": "priv-f1"}
+        socket.echo(req1, {"file": "/other-container/private.docx"})
+        req2 = await socket.request()
+        assert req2["action"] == "get_private_file_url" and req2["params"] == {"file_id": "priv-f1"}
+        socket.echo(req2, {"url": "https://cdn.example/private.docx"})
+        priv_msg = await asyncio.wait_for(messages.get(), 2)
+        assert len(priv_msg.attachments) == 1
+        assert priv_msg.attachments[0].filename == "private.docx"
+        assert Path(priv_msg.attachments[0].local_path).read_bytes() == b"private-docx-body"
+
+        # 3) Group file where get_file fails -> falls back to get_group_file_url, plus video segment.
+        socket.feed(
+            _qq_inbound(
+                [
+                    {"type": "at", "data": {"qq": 99}},
+                    {"type": "file", "data": {"file_id": "/grp-f2", "busid": 102, "name": "group.zip"}},
+                    {"type": "video", "data": {"url": "https://cdn.example/clip.mp4"}},
+                ],
+                group=True,
+                message_id=92,
+            )
+        )
+        g_req1 = await socket.request()
+        assert g_req1["action"] == "get_file"
+        socket.echo(g_req1, None, status="failed", retcode=100, wording="unsupported")
+        g_req2 = await socket.request()
+        assert g_req2["action"] == "get_group_file_url"
+        assert g_req2["params"] == {"group_id": 22, "file_id": "/grp-f2", "busid": 102}
+        socket.echo(g_req2, {"url": "https://cdn.example/group.zip"})
+        grp_msg = await asyncio.wait_for(messages.get(), 2)
+        assert grp_msg.scope == ChatScope.GROUP and grp_msg.mentioned_bot
+        assert [a.kind for a in grp_msg.attachments] == [AttachmentKind.FILE, AttachmentKind.VIDEO]
+        assert Path(grp_msg.attachments[0].local_path).read_bytes() == b"PK-group-zip"
+        assert Path(grp_msg.attachments[1].local_path).read_bytes() == b"mp4-bytes"
+
+
 @pytest.mark.parametrize(
     ("scope", "target", "key"),
     [

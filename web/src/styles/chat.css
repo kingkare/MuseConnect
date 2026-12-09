@@ -21,7 +21,30 @@
 .chat-drawer [data-slot="sheet-title"] { font-size: 16px; padding: 3px 12px 7px; }
 .chat-drawer .session-rail { height: auto; flex: 1; padding: 10px 0; }
 
-.conversation { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; background: var(--card); }
+.conversation { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; background: var(--card); }
+.chat-drop-overlay {
+  position: absolute;
+  inset: 10px;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  border: 2px dashed var(--primary);
+  background: color-mix(in oklch, var(--card) 86%, var(--primary) 14%);
+  pointer-events: none;
+}
+.chat-drop-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-radius: 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--primary);
+  font-size: 14px;
+  font-weight: 700;
+}
 .conversation-header { display: flex; align-items: center; justify-content: space-between; flex: none; gap: 9px; min-height: 57px; border-bottom: 1px solid var(--border); padding: 8px clamp(15px, 2.6vw, 30px); }
 .conversation-heading, .conversation-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .conversation-actions { flex: none; }

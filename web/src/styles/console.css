@@ -675,6 +675,9 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .info-file-row { align-items: center; }
 .info-file-icon { width: 34px; height: 34px; border-radius: 8px; }
 .info-file-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; margin-top: 4px; color: var(--muted-foreground); }
+.info-file-meta .technical { max-width: min(100%, 420px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.info-file-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.info-files-toolbar { justify-content: space-between; }
 
 .info-search-bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 9px; margin-bottom: 13px; max-width: 760px; }
 .info-search-bar .info-search-field { height: 42px; border-radius: 8px; border-color: var(--border-strong); background: var(--card); }

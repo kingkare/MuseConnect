@@ -9,11 +9,13 @@ import json
 import logging
 import mimetypes
 import re
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from datetime import datetime
 from inspect import signature
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from urllib.parse import unquote, urlsplit
 from urllib.request import url2pathname
@@ -51,8 +53,10 @@ _CQ_SEGMENT = re.compile(r"\[CQ:([\w-]+)(,[^\]]*)?\]")
 _ATTACHMENT_KINDS = {
     "image": AttachmentKind.IMAGE,
     "record": AttachmentKind.VOICE,
+    "video": AttachmentKind.VIDEO,
     "file": AttachmentKind.FILE,
 }
+_RECENT_FILE_TTL_SEC = 10.0
 
 
 class _OneBotActionError(RuntimeError):
@@ -118,6 +122,7 @@ class OneBotV11Adapter(ChannelAdapter):
         self._forward_task: asyncio.Task[None] | None = None
         self._reverse_handshake = asyncio.Lock()
         self._last_error: str | None = None
+        self._recent_files: OrderedDict[tuple[str, str, int | None], float] = OrderedDict()
 
     async def start(self) -> None:
         if (
@@ -311,6 +316,13 @@ class OneBotV11Adapter(ChannelAdapter):
                 task = asyncio.create_task(self._handle_message(payload, self.self_id, allow_local))
                 self._inbound_tasks.add(task)
                 task.add_done_callback(self._inbound_tasks.discard)
+            elif payload.get("post_type") == "notice" and payload.get("notice_type") in (
+                "offline_file",
+                "friend_file",
+            ):
+                task = asyncio.create_task(self._handle_notice(payload, self.self_id, allow_local))
+                self._inbound_tasks.add(task)
+                task.add_done_callback(self._inbound_tasks.discard)
 
     async def _call_action(self, action: str, params: dict[str, Any]) -> Any:
         send_frame = self._send_frame
@@ -339,6 +351,59 @@ class OneBotV11Adapter(ChannelAdapter):
             raise _OneBotActionError(action, code, str(wording))
         return response.get("data")
 
+    def _is_duplicate_private_file(
+        self, user_id: str, filename: str, size_bytes: int | None
+    ) -> bool:
+        now = monotonic()
+        while self._recent_files and next(iter(self._recent_files.values())) <= now:
+            self._recent_files.popitem(last=False)
+        key = (user_id, filename, size_bytes)
+        if key in self._recent_files:
+            return True
+        self._recent_files[key] = now + _RECENT_FILE_TTL_SEC
+        if len(self._recent_files) > 128:
+            self._recent_files.popitem(last=False)
+        return False
+
+    async def _handle_notice(
+        self, payload: dict[str, Any], self_id: str | None, allow_local: bool
+    ) -> None:
+        user_id = payload.get("user_id")
+        file_info = payload.get("file")
+        if user_id is None or str(user_id) == self_id or not isinstance(file_info, dict):
+            return
+        try:
+            attachment = await self._receive_attachment(
+                "file",
+                file_info,
+                allow_local,
+                scope="private",
+                chat_id=str(user_id),
+            )
+            if attachment is None:
+                return
+            if self._is_duplicate_private_file(
+                str(user_id), attachment.filename, attachment.size_bytes
+            ):
+                return
+            await self.emit_inbound(
+                InboundMessage(
+                    channel=self.channel_type,
+                    chat_id=str(user_id),
+                    user_id=str(user_id),
+                    user_name="",
+                    scope=ChatScope.PRIVATE,
+                    message_id=str(payload.get("message_id", "")),
+                    text="",
+                    attachments=[attachment],
+                    mentioned_bot=False,
+                    is_voice_input=False,
+                    raw=payload,
+                )
+            )
+        except Exception:
+            logger.exception("Error processing OneBot notice")
+
     async def _handle_message(
         self, payload: dict[str, Any], self_id: str | None, allow_local: bool
     ) -> None:
@@ -362,9 +427,25 @@ class OneBotV11Adapter(ChannelAdapter):
                     mentioned |= target != "all" and target == self_id
                 elif segment in _ATTACHMENT_KINDS:
                     voice_input |= segment == "record"
-                    attachment = await self._receive_attachment(segment, data, allow_local)
+                    attachment = await self._receive_attachment(
+                        segment,
+                        data,
+                        allow_local,
+                        scope=scope,
+                        chat_id=str(chat_id),
+                    )
                     if attachment is not None:
+                        if (
+                            scope == "private"
+                            and segment == "file"
+                            and self._is_duplicate_private_file(
+                                str(user_id), attachment.filename, attachment.size_bytes
+                            )
+                        ):
+                            continue
                         attachments.append(attachment)
+            if not text and not attachments and not voice_input:
+                return
             sender = payload.get("sender") or {}
             await self.emit_inbound(
                 InboundMessage(
@@ -453,22 +534,47 @@ class OneBotV11Adapter(ChannelAdapter):
         return None
 
     async def _receive_attachment(
-        self, segment: str, data: dict[str, Any], allow_local: bool
+        self,
+        segment: str,
+        data: dict[str, Any],
+        allow_local: bool,
+        *,
+        scope: str = "private",
+        chat_id: str | None = None,
     ) -> Attachment | None:
         loaded = await self._attachment_bytes(data, allow_local)
-        file_ref = data.get("file_id") or data.get("file")
+        file_ref = data.get("file_id") or data.get("id") or data.get("file")
         if loaded is None and isinstance(file_ref, str) and file_ref and "://" not in file_ref:
-            action = {"image": "get_image", "record": "get_record", "file": "get_file"}[segment]
-            params = {"file_id" if segment == "file" else "file": file_ref}
-            if segment == "record":
-                params["out_format"] = "mp3"
-            # Some relays report a file ID before exposing a URL or cache path.
-            with suppress(RuntimeError, OSError, ConnectionClosed):
-                resolved = await self._call_action(action, params)
-                if isinstance(resolved, dict):
-                    loaded = await self._attachment_bytes(resolved, allow_local)
-                    if loaded is not None:
-                        data = {**data, **resolved}
+            attempts: list[tuple[str, dict[str, Any]]] = []
+            if segment == "image":
+                attempts.append(("get_image", {"file": file_ref}))
+            elif segment == "record":
+                attempts.append(("get_record", {"file": file_ref, "out_format": "mp3"}))
+            else:
+                attempts.append(("get_file", {"file_id": file_ref}))
+                if scope == "group" and chat_id and chat_id.isdigit():
+                    group_params: dict[str, Any] = {
+                        "group_id": int(chat_id),
+                        "file_id": file_ref,
+                    }
+                    busid = data.get("busid")
+                    if isinstance(busid, int) or (isinstance(busid, str) and busid.isdigit()):
+                        group_params["busid"] = int(busid)
+                    attempts.append(("get_group_file_url", group_params))
+                elif scope == "private":
+                    attempts.append(("get_private_file_url", {"file_id": file_ref}))
+                attempts.append(("get_file", {"file": file_ref}))
+            # Some relays report a file ID before exposing a URL or cache path,
+            # or return a container-local path unreadable from MuseConnect's container.
+            for action, params in attempts:
+                with suppress(RuntimeError, OSError, ConnectionClosed):
+                    resolved = await self._call_action(action, params)
+                    if isinstance(resolved, dict):
+                        merged = {**data, **resolved}
+                        loaded = await self._attachment_bytes(merged, allow_local)
+                        if loaded is not None:
+                            data = merged
+                            break
         if loaded is None:
             logger.warning("Could not load OneBot %s attachment", segment)
             return None

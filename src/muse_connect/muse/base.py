@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 from muse_connect.models import (
     ApprovalRequest,
@@ -151,3 +152,13 @@ class MuseClient(ABC):
     ) -> list[MuseFileInfo]:
         """List generated images/files in the given session."""
         return []
+
+    async def upload_file(
+        self,
+        local_path: Path,
+        filename: str,
+        *,
+        mime_type: str = "application/octet-stream",
+    ) -> MuseFileInfo:
+        """Upload a local file directly into Muse's cloud workspace."""
+        raise MuseGatewayError("当前网关不支持上传文件。")

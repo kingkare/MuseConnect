@@ -130,6 +130,11 @@ export function createApi(token: string) {
       if (sessionId !== null) query.set("session_id", sessionId);
       return get<{ session_id: SessionId; files: MuseFileInfo[] }>(`/api/info/files?${query}`, signal);
     },
+    uploadFiles: (files: File[]) => {
+      const body = new FormData();
+      for (const file of files) body.append("files", file);
+      return request<{ files: MuseFileInfo[] }>("/api/info/files/upload", token, { method: "POST", body });
+    },
     infoSearch: (q: string, sessionId: SessionId = null, limit = 15, signal?: AbortSignal) => {
       const query = new URLSearchParams({ q, limit: String(limit) });
       if (sessionId !== null) query.set("session_id", sessionId);

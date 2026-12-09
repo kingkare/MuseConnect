@@ -1,9 +1,10 @@
 import {
-  useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent, type ReactNode,
+  useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type ClipboardEvent, type DragEvent, type FormEvent, type MouseEvent, type ReactNode,
 } from "react";
 import {
   AtSign, Check, ChevronDown, ChevronRight, Download, FileText, ImageIcon, MessageSquare,
-  Paperclip, Plus, RefreshCw, X,
+  Paperclip, Plus, RefreshCw, Upload, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -292,9 +293,23 @@ function Composer({ draft, update, send, sending, disabled, feedback }: {
   sending: boolean; disabled: boolean; feedback?: ReactNode;
 }) {
   const picker = useRef<HTMLInputElement>(null);
+  function handlePaste(event: ClipboardEvent<HTMLDivElement>) {
+    if (disabled || sending) return;
+    const pasted: File[] = [];
+    for (const item of Array.from(event.clipboardData?.items ?? [])) {
+      if (item.kind === "file") {
+        const file = item.getAsFile();
+        if (file) pasted.push(file);
+      }
+    }
+    if (pasted.length) {
+      update({ ...draft, files: [...draft.files, ...pasted] });
+      if (!event.clipboardData?.getData("text/plain")) event.preventDefault();
+    }
+  }
   return (
     <div className="composer-foot">
-      <div className="composer-width">
+      <div className="composer-width" onPaste={handlePaste}>
         {feedback}
         {!sending && !!draft.files.length && (
           <ul className="draft-attachments" aria-label="待发送附件">
@@ -302,6 +317,7 @@ function Composer({ draft, update, send, sending, disabled, feedback }: {
               const Icon = file.type.startsWith("image/") ? ImageIcon : FileText;
               return <li className="attachment-chip" key={`${file.name}-${file.lastModified}-${index}`}>
                 <Icon size={15} aria-hidden="true" /><span title={file.name}>{file.name}</span>
+                <small>{fileSize(file.size)}</small>
                 <button type="button" aria-label={`移除 ${file.name}`}
                   onClick={() => update({ ...draft, files: draft.files.filter((_, i) => i !== index) })}>
                   <X size={14} />
@@ -319,8 +335,8 @@ function Composer({ draft, update, send, sending, disabled, feedback }: {
         <PromptInput value={sending ? "" : draft.text} onValueChange={(text) => update({ ...draft, text })}
           onSubmit={send} minRows={2} maxRows={6} className="chat-composer" autoComplete="off"
           disabled={disabled} readOnly={sending} loading={sending} hasAttachment={!sending && !!draft.files.length}
-          labels={{ placeholder: "发送消息给 Muse", label: "消息", send: "发送消息", waiting: "正在等待 Muse 回复" }}
-          leadingAction={<Button variant="ghost" size="icon" className="add-attachment" aria-label="添加附件" title="添加附件"
+          labels={{ placeholder: "发送消息，或拖拽 / 粘贴文件给 Muse", label: "消息", send: "发送消息", waiting: "正在等待 Muse 回复" }}
+          leadingAction={<Button variant="ghost" size="icon" className="add-attachment" aria-label="上传图片或文件" title="上传图片或文件"
             disabled={disabled || sending} onClick={() => picker.current?.click()}><Paperclip size={19} /></Button>} />
       </div>
     </div>
@@ -344,6 +360,8 @@ export function ChatPage({ api, live, active, notify }: {
   const [creating, setCreating] = useState(false);
   const [createTitle, setCreateTitle] = useState("");
   const [createError, setCreateError] = useState("");
+  const [dragging, setDragging] = useState(false);
+  const dragDepth = useRef(0);
   const sends = useRef(new Set<string>());
   const nextTurn = useRef(0);
   const viewport = useRef<HTMLDivElement>(null);
@@ -483,11 +501,54 @@ export function ChatPage({ api, live, active, notify }: {
   };
   const refreshMessages = () => setReload((version) => version + 1);
   const failedRead = readError?.key === key ? readError.message : undefined;
+  const canAttach = !!selected && !turn;
+
+  function hasDraggedFiles(event: DragEvent<HTMLElement>) {
+    return Array.from(event.dataTransfer?.types ?? []).includes("Files");
+  }
+
+  function onDragEnter(event: DragEvent<HTMLElement>) {
+    if (!canAttach || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth.current += 1;
+    setDragging(true);
+  }
+
+  function onDragOver(event: DragEvent<HTMLElement>) {
+    if (!canAttach || !hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }
+
+  function onDragLeave(event: DragEvent<HTMLElement>) {
+    if (!dragging) return;
+    event.preventDefault();
+    dragDepth.current = Math.max(0, dragDepth.current - 1);
+    if (dragDepth.current === 0) setDragging(false);
+  }
+
+  function onDrop(event: DragEvent<HTMLElement>) {
+    event.preventDefault();
+    dragDepth.current = 0;
+    setDragging(false);
+    if (!canAttach) return;
+    const dropped = Array.from(event.dataTransfer?.files ?? []);
+    if (dropped.length) updateDraft({ ...draft, files: [...draft.files, ...dropped] });
+  }
 
   return (
     <div className="chat-page">
       <aside className="desktop-sessions" aria-label="对话列表"><SessionRail {...railProps} /></aside>
-      <section className="conversation" aria-labelledby="conversation-title">
+      <section className={cn("conversation", dragging && "is-dragging")} aria-labelledby="conversation-title"
+        onDragEnter={onDragEnter} onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+        {dragging && (
+          <div className="chat-drop-overlay" aria-hidden="true">
+            <div className="chat-drop-card">
+              <Upload size={24} />
+              <span>松开即可添加图片或文件</span>
+            </div>
+          </div>
+        )}
         <header className="conversation-header">
           <div className="conversation-heading">
             <MessageSquare size={19} aria-hidden="true" />

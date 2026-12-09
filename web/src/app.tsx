@@ -108,7 +108,7 @@ function Console({
       onLogout={healthInfo.auth_required ? onLogout : undefined}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
-        {page === "info" && <InfoPage api={api} go={go} />}
+        {page === "info" && <InfoPage api={api} go={go} notify={notify} />}
         {page === "acp" && <AcpPage api={api} notify={notify} />}
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}

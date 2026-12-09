@@ -803,6 +803,28 @@ async def test_gateway_send_message_uploads_large_file_through_rpc_and_sends_fil
     assert reply.text == "已读取文件内容。" and not reply.timed_out
 
 
+async def test_gateway_upload_file_direct_to_workspace(settings, wire, tmp_path):
+    gateway = MuseGateway(settings)
+    sample = tmp_path / "spec.md"
+    payload = b"# MuseConnect Upload Test\n"
+    sample.write_bytes(payload)
+
+    calls: list[tuple[str, dict]] = []
+    wire.call_json.side_effect = lambda method, *, body=None, timeout=None: (
+        calls.append((method, body)) or {"ok": True}
+    )
+
+    info = await gateway.upload_file(sample, "spec.md", mime_type="text/markdown")
+    assert info.filename == "spec.md"
+    assert info.kind == AttachmentKind.FILE
+    assert info.mime_type == "text/markdown"
+    assert info.source_ref.startswith("sandbox://workspace/user/files/spec_0_")
+    assert info.source_ref.endswith(".md")
+    fs_calls = [(method, body) for method, body in calls if method.startswith("fs.")]
+    assert len(fs_calls) == 1 and fs_calls[0][0] == "fs.write"
+    assert base64.b64decode(fs_calls[0][1]["data_base64"]) == payload
+
+
 async def test_gateway_send_progress_final_quiet_and_late_media(settings, wire, monkeypatch):
     monkeypatch.setattr(gateway_module, "_POLL_INTERVAL", 0.01)
     monkeypatch.setenv("MUSE_NODE_ID", "unit-node")

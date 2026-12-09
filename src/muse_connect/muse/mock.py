@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+import mimetypes
 import struct
 import zlib
 from datetime import timedelta
+from pathlib import Path
 from typing import Literal
+from urllib.parse import quote
 from uuid import uuid4
 
 from muse_connect.config import Settings
@@ -86,6 +89,7 @@ class MockMuseGateway(MuseClient):
         }
         self._histories: dict[str | None, list[MuseMessage]] = {sid: [] for sid in self._sessions}
         self._approvals: dict[str, ApprovalRequest] = {}
+        self._uploaded_files: list[MuseFileInfo] = []
         self._add_message(
             None, "assistant", "你好，我是 Muse。可以帮你整理信息，也可以试试说「画一张图」。"
         )
@@ -439,15 +443,56 @@ class MockMuseGateway(MuseClient):
         self, session_id: str | None = None, limit: int = 15
     ) -> list[MuseFileInfo]:
         files = [
-            MuseFileInfo(
-                filename=file.filename,
-                kind=file.kind,
-                mime_type=file.mime_type,
-                source_ref=file.source_ref or "",
-                seq=msg.seq,
-                url=file.url,
-            )
-            for msg in reversed(self._histories[self._require_session(session_id)])
-            for file in msg.attachments
+            *reversed(self._uploaded_files),
+            *(
+                MuseFileInfo(
+                    filename=file.filename,
+                    kind=file.kind,
+                    mime_type=file.mime_type,
+                    source_ref=file.source_ref or "",
+                    seq=msg.seq,
+                    url=file.url,
+                )
+                for msg in reversed(self._histories[self._require_session(session_id)])
+                for file in msg.attachments
+            ),
         ]
         return files[:limit]
+
+    async def upload_file(
+        self,
+        local_path: Path,
+        filename: str,
+        *,
+        mime_type: str = "application/octet-stream",
+    ) -> MuseFileInfo:
+        if not local_path.is_file():
+            raise MuseGatewayError("待上传的文件不存在。")
+        name = (filename or local_path.name).replace("\\", "/").rsplit("/", 1)[-1] or local_path.name
+        mime = (
+            mime_type.partition(";")[0].strip().lower()
+            if mime_type and mime_type != "application/octet-stream"
+            else (mimetypes.guess_type(name)[0] or "application/octet-stream")
+        )
+        kind = {
+            "image": AttachmentKind.IMAGE,
+            "audio": AttachmentKind.AUDIO,
+            "video": AttachmentKind.VIDEO,
+        }.get(mime.partition("/")[0], AttachmentKind.FILE)
+        url: str | None = None
+        try:
+            resolved = local_path.resolve()
+            if resolved.parent == self.settings.media_dir.resolve():
+                url = "/api/media/" + quote(resolved.name, safe="")
+        except OSError:
+            pass
+        info = MuseFileInfo(
+            filename=name,
+            kind=kind,
+            mime_type=mime,
+            source_ref=f"sandbox://workspace/user/files/{name}",
+            seq=0,
+            url=url,
+        )
+        self._uploaded_files.append(info)
+        return info

@@ -791,3 +791,37 @@ def test_info_api_validates_query_text_and_limits_before_calling_muse(info_api, 
             )
             assert response.status_code == 422, (endpoint, limit, response.text)
     search.assert_not_awaited()
+
+
+def test_info_upload_files_endpoint_uploads_and_lists_workspace_files(info_api):
+    client, _context = info_api
+
+    bad_ct = client.post("/api/info/files/upload", json={"files": []}, headers=_HEADERS)
+    assert bad_ct.status_code == 415
+
+    empty = client.post(
+        "/api/info/files/upload", files={"note": (None, "none")}, headers=_HEADERS
+    )
+    assert empty.status_code == 400
+
+    response = client.post(
+        "/api/info/files/upload",
+        files=[
+            ("files", ("report.pdf", b"%PDF-1.7\nupload test\n", "application/pdf")),
+            ("files", ("notes.txt", b"hello muse workspace", "text/plain")),
+        ],
+        headers=_HEADERS,
+    )
+    assert response.status_code == 200, response.text
+    uploaded = response.json()["files"]
+    assert [item["filename"] for item in uploaded] == ["report.pdf", "notes.txt"]
+    assert all(item["source_ref"].startswith("sandbox://workspace/user/files/") for item in uploaded)
+    assert all(item["url"].startswith("/api/media/") for item in uploaded)
+
+    download = client.get(uploaded[0]["url"], headers=_HEADERS)
+    assert download.status_code == 200 and download.content == b"%PDF-1.7\nupload test\n"
+
+    listed = client.get("/api/info/files", headers=_HEADERS)
+    assert listed.status_code == 200
+    listed_names = [item["filename"] for item in listed.json()["files"]]
+    assert "report.pdf" in listed_names and "notes.txt" in listed_names
