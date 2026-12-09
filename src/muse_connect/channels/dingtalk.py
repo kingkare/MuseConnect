@@ -51,6 +51,7 @@ _MEDIA_KINDS = {
     "picture": AttachmentKind.IMAGE,
     "file": AttachmentKind.FILE,
     "audio": AttachmentKind.VOICE,
+    "video": AttachmentKind.VIDEO,
 }
 
 
@@ -339,6 +340,10 @@ class DingTalkAdapter(ChannelAdapter):
                     fragments.append(part.get("text") or "")
                     if part.get("type") == "picture" or part.get("pictureDownloadCode"):
                         media.append((AttachmentKind.IMAGE, part))
+                    elif part.get("type") == "file" and part.get("downloadCode"):
+                        media.append((AttachmentKind.FILE, part))
+                    elif part.get("type") == "video" and part.get("downloadCode"):
+                        media.append((AttachmentKind.VIDEO, part))
             text = "".join(fragments) or text
         elif msg_type in _MEDIA_KINDS:
             media.append((_MEDIA_KINDS[msg_type], content))

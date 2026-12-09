@@ -57,6 +57,7 @@ _RESOURCE_KINDS = {
     "image": AttachmentKind.IMAGE,
     "file": AttachmentKind.FILE,
     "audio": AttachmentKind.AUDIO,
+    "media": AttachmentKind.VIDEO,
 }
 _MAX_UINT64 = (1 << 64) - 1
 _MAX_EVENT_SIZE = 8 * 1024 * 1024

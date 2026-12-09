@@ -21,7 +21,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import UploadFile
 
 from muse_connect import __version__
@@ -104,8 +104,9 @@ class _CreateChatRequest(BaseModel):
 
 
 class _AcpPromptRequest(BaseModel):
-    text: str
+    text: str = ""
     mode: SessionMode = "local_coding"
+    attachments: list[Attachment] = Field(default_factory=list)
 
 
 class _AcpCleanupRequest(BaseModel):
@@ -533,7 +534,11 @@ def create_app(
     @api.post("/acp/sessions/{session_id}/prompt")
     async def prompt_acp_session(session_id: str, body: _AcpPromptRequest) -> dict[str, Any]:
         require_acp()
-        if not body.text.strip():
+        # Remote callers may only supply inline base64 or Muse sandbox refs, never host paths.
+        safe_attachments = [
+            att.model_copy(update={"local_path": None}) for att in body.attachments
+        ]
+        if not body.text.strip() and not safe_attachments:
             raise HTTPException(400, "请输入消息。")
         if session_id not in context.acp_threads:
             refresh_acp_threads()
@@ -541,7 +546,13 @@ def create_app(
             raise HTTPException(409, "该 ACP 会话正在处理请求。")
         acp_busy.add(session_id)
         try:
-            reply = await send_muse_prompt(context.muse, session_id, body.text, mode=body.mode)
+            reply = await send_muse_prompt(
+                context.muse,
+                session_id,
+                body.text,
+                mode=body.mode,
+                attachments=safe_attachments or None,
+            )
             # An administrator can prompt an existing side chat. Track that use
             # without granting ACP ownership or permission to delete the chat.
             thread = context.acp_threads.get(session_id) or AcpRemoteThread(session_id=session_id)

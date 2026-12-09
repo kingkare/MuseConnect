@@ -35,6 +35,7 @@ from muse_connect.acp.context import (
     WarmThreadPool,
     build_fallback_handoff,
     expand_prompt_blocks,
+    extract_prompt_attachments,
     load_project_instructions,
     should_compact,
 )
@@ -59,7 +60,7 @@ from muse_connect.acp.transport import (
     load_acp_proxy_policy,
 )
 from muse_connect.config import Settings
-from muse_connect.models import MuseReply, utc_now
+from muse_connect.models import Attachment, MuseReply, utc_now
 from muse_connect.muse.base import MuseAuthError, MuseError, MuseGatewayError
 from muse_connect.proxy import ProxyManager, ProxyRequiredError, ProxyValidationError
 
@@ -280,7 +281,7 @@ class MuseAcpAgent(acp.Agent):
             agent_capabilities=s.AgentCapabilities(
                 load_session=True,
                 session_capabilities=s.SessionCapabilities(list=s.SessionListCapabilities()),
-                prompt_capabilities=s.PromptCapabilities(embedded_context=True),
+                prompt_capabilities=s.PromptCapabilities(embedded_context=True, image=True),
                 mcp_capabilities=s.McpCapabilities(http=True, sse=True),
             ),
             auth_methods=[],
@@ -535,10 +536,13 @@ class MuseAcpAgent(acp.Agent):
         self._require_idle(state)
         async with state.operation:
             text = expand_prompt_blocks(prompt, state.cwd, state.policy)
-            if not text.strip():
+            attachments = extract_prompt_attachments(prompt)
+            if not text.strip() and not attachments:
                 raise acp.RequestError.invalid_params({"message": "Enter a prompt."})
             state.cancel_event.clear()
-            state.turn = asyncio.create_task(self._run_turn(state, text))
+            state.turn = asyncio.create_task(
+                self._run_turn(state, text, attachments=attachments or None)
+            )
             try:
                 stop_reason = await state.turn
             except asyncio.CancelledError:
@@ -556,10 +560,16 @@ class MuseAcpAgent(acp.Agent):
                 self._save(state)
         return s.PromptResponse(stop_reason=stop_reason)
 
-    async def _run_turn(self, state: AcpSessionState, text: str) -> s.StopReason:
+    async def _run_turn(
+        self,
+        state: AcpSessionState,
+        text: str,
+        *,
+        attachments: list[Attachment] | None = None,
+    ) -> s.StopReason:
         fields = text.strip().split(maxsplit=1)
-        command = fields[0].removeprefix("/")
-        if fields[0].startswith("/") and command in _COMMANDS:
+        command = fields[0].removeprefix("/") if fields else ""
+        if fields and fields[0].startswith("/") and command in _COMMANDS:
             await self._slash(state, command, fields[1].strip() if len(fields) == 2 else "")
             return "end_turn"
 
@@ -579,7 +589,9 @@ class MuseAcpAgent(acp.Agent):
                     raise MuseGatewayError(
                         "Muse did not accept the saved handoff. Retry the prompt."
                     )
-            reply = await self._send(state, build_cloud_muse_prompt(text), on_delta=emit)
+            reply = await self._send(
+                state, build_cloud_muse_prompt(text), attachments=attachments, on_delta=emit
+            )
             if reply.timed_out:
                 await self._message(state, "\nMuse did not finish this reply before the timeout.")
             return "end_turn"
@@ -595,7 +607,7 @@ class MuseAcpAgent(acp.Agent):
                 + text
             )
 
-        reason = await self._tool_loop(state, text, emit)
+        reason = await self._tool_loop(state, text, emit, attachments=attachments)
         history.assistant = state.policy.redact_secrets(history.assistant)
         if should_compact(state.record.char_count, self.settings.acp_compact_threshold_chars):
             try:
@@ -612,6 +624,7 @@ class MuseAcpAgent(acp.Agent):
         state: AcpSessionState,
         text: str,
         *,
+        attachments: list[Attachment] | None = None,
         on_delta: DeltaCallback | None = None,
         mode: str | None = None,
     ) -> MuseReply:
@@ -630,21 +643,29 @@ class MuseAcpAgent(acp.Agent):
                 emitted = True
                 await on_delta(delta)
 
-        reply = await self.transport.send_prompt(
-            thread_id,
-            text,
-            mode=mode or state.record.mode,
-            on_delta=relay if on_delta is not None else None,
-        )
+        send_kwargs: dict[str, Any] = {
+            "mode": mode or state.record.mode,
+            "on_delta": relay if on_delta is not None else None,
+        }
+        if attachments:
+            send_kwargs["attachments"] = attachments
+        reply = await self.transport.send_prompt(thread_id, text, **send_kwargs)
         state.record.char_count += len(reply.text)
         if not emitted and reply.text and on_delta is not None:
             await relay(reply.text)
         return reply
 
     async def _tool_loop(
-        self, state: AcpSessionState, text: str, emit: DeltaCallback
+        self,
+        state: AcpSessionState,
+        text: str,
+        emit: DeltaCallback,
+        *,
+        attachments: list[Attachment] | None = None,
     ) -> s.StopReason:
-        async def reply_and_calls(text: str) -> tuple[MuseReply, list[ParsedToolCall], str]:
+        async def reply_and_calls(
+            text: str, turn_attachments: list[Attachment] | None = None
+        ) -> tuple[MuseReply, list[ParsedToolCall], str]:
             parser = StreamingToolParser()
             calls: list[ParsedToolCall] = []
             visible: list[str] = []
@@ -658,13 +679,17 @@ class MuseAcpAgent(acp.Agent):
             async def feed(delta: str) -> None:
                 await consume(parser.feed(delta))
 
-            reply = await self._send(state, text, on_delta=feed)
+            reply = await self._send(
+                state, text, attachments=turn_attachments, on_delta=feed
+            )
             await consume(parser.flush())
             return reply, calls, "".join(visible).strip()
 
         probed = False
+        pending_attachments = attachments
         for _ in range(MAX_TOOL_ROUNDS):
-            reply, calls, message = await reply_and_calls(text)
+            reply, calls, message = await reply_and_calls(text, pending_attachments)
+            pending_attachments = None
             if reply.timed_out:
                 await self._message(state, "\nMuse did not finish this reply before the timeout.")
                 return "end_turn"

@@ -5,19 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import mimetypes
 import os
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from pydantic import AwareDatetime, BaseModel, Field, ValidationError
 
-from muse_connect.models import AcpRemoteThread, utc_now
+from muse_connect.models import AcpRemoteThread, Attachment, AttachmentKind, utc_now
 
 if TYPE_CHECKING:
     from muse_connect.acp.security import SecurityPolicy
@@ -177,6 +178,57 @@ def expand_prompt_blocks(
                 parts.append(f"[{item['type'].capitalize()} attachment]")
     parts.extend(section for raw in mentions if (section := file_section(raw)))
     return "\n\n".join(part for part in parts if part)
+
+
+def extract_prompt_attachments(prompt_blocks: Sequence[Any]) -> list[Attachment]:
+    """Extract binary image/file attachments from ACP prompt content blocks."""
+    attachments: list[Attachment] = []
+    for index, block in enumerate(prompt_blocks, 1):
+        item = block if isinstance(block, dict) else block.model_dump()
+        kind = item.get("type")
+        if kind == "image":
+            data = item.get("data")
+            if not isinstance(data, str) or not data.strip():
+                continue
+            mime = str(item.get("mimeType") or item.get("mime_type") or "image/png").strip()
+            ext = mimetypes.guess_extension(mime) or ".png"
+            uri = str(item.get("uri") or "")
+            name = PurePosixPath(unquote(urlsplit(uri).path)).name if uri else f"image-{index}{ext}"
+            attachments.append(
+                Attachment(
+                    kind=AttachmentKind.IMAGE,
+                    filename=name or f"image-{index}{ext}",
+                    mime_type=mime,
+                    data_b64=data.strip(),
+                )
+            )
+        elif kind == "resource":
+            resource = item.get("resource") or {}
+            blob = resource.get("blob")
+            if not isinstance(blob, str) or not blob.strip():
+                continue
+            mime = str(
+                resource.get("mimeType") or resource.get("mime_type") or "application/octet-stream"
+            ).strip()
+            uri = str(resource.get("uri") or "")
+            name = PurePosixPath(unquote(urlsplit(uri).path)).name if uri else ""
+            if not name:
+                ext = mimetypes.guess_extension(mime) or ".bin"
+                name = f"resource-{index}{ext}"
+            att_kind = {
+                "image": AttachmentKind.IMAGE,
+                "video": AttachmentKind.VIDEO,
+                "audio": AttachmentKind.AUDIO,
+            }.get(mime.partition("/")[0], AttachmentKind.FILE)
+            attachments.append(
+                Attachment(
+                    kind=att_kind,
+                    filename=name,
+                    mime_type=mime,
+                    data_b64=blob.strip(),
+                )
+            )
+    return attachments
 
 
 class HistoryTurn(BaseModel):

@@ -536,8 +536,13 @@ class QQBotAdapter(ChannelAdapter):
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{uuid4().hex}{suffix}"
         await asyncio.to_thread(path.write_bytes, content)
+        kind = {
+            "image": AttachmentKind.IMAGE,
+            "video": AttachmentKind.VIDEO,
+            "audio": AttachmentKind.AUDIO,
+        }.get(mime.partition("/")[0], AttachmentKind.FILE)
         return Attachment(
-            kind=AttachmentKind.IMAGE if mime.startswith("image/") else AttachmentKind.FILE,
+            kind=kind,
             filename=name,
             mime_type=mime,
             local_path=str(path),

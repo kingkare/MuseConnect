@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -11,7 +12,7 @@ from pydantic import ValidationError
 
 from muse_connect.acp.context import AcpThreadRegistry
 from muse_connect.config import Settings
-from muse_connect.models import AcpBridgeStatus, AcpRemoteThread, MuseReply
+from muse_connect.models import AcpBridgeStatus, AcpRemoteThread, Attachment, MuseReply
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError, MuseGatewayError
 from muse_connect.proxy import ProxyManager
 from muse_connect.store import StateStore
@@ -39,6 +40,7 @@ class AcpMuseTransport(ABC):
         text: str,
         *,
         mode: str = "local_coding",
+        attachments: list[Attachment] | None = None,
         on_delta: DeltaCallback | None = None,
     ) -> MuseReply: ...
 
@@ -69,7 +71,12 @@ async def create_muse_thread(muse: MuseClient, title: str) -> AcpRemoteThread:
 
 
 async def send_muse_prompt(
-    muse: MuseClient, thread_id: str, text: str, *, mode: str = "local_coding"
+    muse: MuseClient,
+    thread_id: str,
+    text: str,
+    *,
+    mode: str = "local_coding",
+    attachments: list[Attachment] | None = None,
 ) -> MuseReply:
     from muse_connect.muse.mock import MockMuseGateway
 
@@ -78,6 +85,8 @@ async def send_muse_prompt(
         # readable and ensure an echoed example cannot turn into a real tool call.
         _, separator, user_text = text.partition(USER_REQUEST_SEPARATOR)
         text = (user_text if separator else text).replace("<muse_tool", "&lt;muse_tool")
+    if attachments:
+        return await muse.send_message(text, session_id=thread_id, attachments=attachments)
     return await muse.send_message(text, session_id=thread_id)
 
 
@@ -156,12 +165,15 @@ class LocalMuseAcpTransport(AcpMuseTransport):
         text: str,
         *,
         mode: str = "local_coding",
+        attachments: list[Attachment] | None = None,
         on_delta: DeltaCallback | None = None,
     ) -> MuseReply:
         if self.registry.get(thread_id) is None:
             raise MuseGatewayError("ACP thread not found.")
         self.registry.touch(thread_id)
-        reply = await send_muse_prompt(self.muse, thread_id, text, mode=mode)
+        reply = await send_muse_prompt(
+            self.muse, thread_id, text, mode=mode, attachments=attachments
+        )
         self.registry.touch(thread_id, count_turn=True)
         # MuseClient.on_progress delivers untyped, replaceable snapshots and
         # commentary. Only committed reply text is safe to append to ACP.
@@ -277,12 +289,18 @@ class RemoteBridgeAcpTransport(AcpMuseTransport):
         text: str,
         *,
         mode: str = "local_coding",
+        attachments: list[Attachment] | None = None,
         on_delta: DeltaCallback | None = None,
     ) -> MuseReply:
+        body: dict[str, Any] = {"text": text, "mode": mode}
+        if attachments:
+            body["attachments"] = [
+                a.model_dump(mode="json", exclude={"local_path"}) for a in attachments
+            ]
         payload = await self._request(
             "POST",
             f"sessions/{quote(thread_id, safe='')}/prompt",
-            json={"text": text, "mode": mode},
+            json=body,
         )
         try:
             reply = MuseReply.model_validate(payload.get("reply"))

@@ -31,6 +31,7 @@ from muse_connect.acp.context import (
     WarmThreadPool,
     build_fallback_handoff,
     expand_prompt_blocks,
+    extract_prompt_attachments,
     load_project_instructions,
     should_compact,
 )
@@ -186,6 +187,30 @@ def test_expand_resources_and_at_files_without_reading_outside_workspace(tmp_pat
         secret not in text for secret in ("read past cap", "private outside", "private binary")
     )
     assert "https://example.com/unfetched" in text
+
+
+def test_extract_prompt_attachments_handles_image_and_binary_resource() -> None:
+    blocks = [
+        s.TextContentBlock(type="text", text="Inspect these"),
+        s.ImageContentBlock(type="image", data="iVBORw0KGgo=", mimeType="image/png"),
+        s.EmbeddedResourceContentBlock(
+            type="resource",
+            resource=s.BlobResourceContents(
+                uri="file:///tmp/spec.pdf",
+                mimeType="application/pdf",
+                blob="JVBERi0xLjQ=",
+            ),
+        ),
+    ]
+    attachments = extract_prompt_attachments(blocks)
+    assert len(attachments) == 2
+    assert attachments[0].kind == "image"
+    assert attachments[0].mime_type == "image/png"
+    assert attachments[0].data_b64 == "iVBORw0KGgo="
+    assert attachments[1].kind == "file"
+    assert attachments[1].filename == "spec.pdf"
+    assert attachments[1].mime_type == "application/pdf"
+    assert attachments[1].data_b64 == "JVBERi0xLjQ="
 
 
 def _record(
