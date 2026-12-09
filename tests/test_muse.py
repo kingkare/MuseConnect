@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import stat
 import struct
@@ -10,18 +11,29 @@ import time
 import zlib
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from muse_cli import gateway as sdk
+from noise.connection import Keypair, NoiseConnection
 
 from muse_connect.config import Settings
 from muse_connect.models import Attachment, AttachmentKind, PollEventsResult
 from muse_connect.muse import gateway as gateway_module
+from muse_connect.muse import media as media_module
 from muse_connect.muse.base import MuseAuthError, MuseGatewayError
-from muse_connect.muse.gateway import MuseGateway, parse_cookie_input
-from muse_connect.muse.media import extract_attachments_from_event, prepare_outbound_items
+from muse_connect.muse.gateway import (
+    MuseGateway,
+    _install_chunked_sender,
+    parse_cookie_input,
+)
+from muse_connect.muse.media import (
+    extract_attachments_from_event,
+    prepare_outbound_items,
+    sniff_image_mime,
+)
 from muse_connect.muse.mock import MockMuseGateway
 from muse_connect.muse.watcher import MuseWatcher
 from muse_connect.store import StateStore
@@ -390,7 +402,7 @@ async def test_media_extraction_canonicalizes_resources_and_sanitizes_names(sett
     assert wire.download_file.call_count == 5
 
 
-async def test_outbound_file_context_uses_supported_text_shape():
+async def test_outbound_file_context_uses_native_ref_and_safe_fallback():
     items = await prepare_outbound_items(
         Wire(),
         "帮我看看",
@@ -408,12 +420,387 @@ async def test_outbound_file_context_uses_supported_text_shape():
                 mime_type="text/csv",
                 source_ref="sandbox://workspace/existing.csv",
             ),
+            Attachment(
+                kind="file",
+                filename="坏路径.txt",
+                mime_type="text/plain",
+                source_ref="sandbox://../etc/passwd",
+            ),
         ],
     )
-    assert len(items) == 1 and items[0]["type"] == "text"
+    assert len(items) == 2
+    assert items[0]["type"] == "text"
     assert "本地.png" in items[0]["text"] and "未传输文件内容" in items[0]["text"]
-    assert "sandbox://workspace/existing.csv" in items[0]["text"]
+    assert "坏路径.txt" in items[0]["text"] and "未传输文件内容" in items[0]["text"]
     assert "secret-" not in items[0]["text"]
+    assert items[1] == {
+        "type": "file_ref",
+        "mime_type": "text/csv",
+        "path": "workspace/existing.csv",
+        "filename": "已有.csv",
+    }
+
+
+async def test_prepare_outbound_items_sends_inline_image_and_file(tmp_path):
+    # Reproduces issue #1: OneBot JPEG image saved with a .png filename.
+    jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x11\x22" * 512
+    image_path = tmp_path / "FEDA9CEEE3B5230107E2F4927A37DA64.png"
+    image_path.write_bytes(jpeg_bytes)
+
+    pdf_bytes = b"%PDF-1.7\nhello muse\n"
+    pdf_path = tmp_path / "report.pdf"
+    pdf_path.write_bytes(pdf_bytes)
+
+    assert sniff_image_mime(jpeg_bytes) == "image/jpeg"
+    assert sniff_image_mime(b"\x89PNG\r\n\x1a\nxxxx") == "image/png"
+
+    items = await prepare_outbound_items(
+        Wire(),
+        "帮我看图和文档",
+        [
+            Attachment(
+                kind=AttachmentKind.IMAGE,
+                filename="FEDA9CEEE3B5230107E2F4927A37DA64.png",
+                mime_type="application/octet-stream",
+                local_path=str(image_path),
+                size_bytes=len(jpeg_bytes),
+            ),
+            Attachment(
+                kind=AttachmentKind.FILE,
+                filename="report.pdf",
+                mime_type="application/pdf",
+                local_path=str(pdf_path),
+                size_bytes=len(pdf_bytes),
+            ),
+        ],
+    )
+    assert items == [
+        {"type": "text", "text": "帮我看图和文档"},
+        {
+            "type": "image",
+            "mime_type": "image/jpeg",
+            "data_base64": base64.b64encode(jpeg_bytes).decode("ascii"),
+            "filename": "FEDA9CEEE3B5230107E2F4927A37DA64.png",
+        },
+        {
+            "type": "file",
+            "mime_type": "application/pdf",
+            "data_base64": base64.b64encode(pdf_bytes).decode("ascii"),
+            "filename": "report.pdf",
+        },
+    ]
+
+    # Image-only turn (no caption) omits empty text item.
+    image_only = await prepare_outbound_items(
+        Wire(),
+        "",
+        [
+            Attachment(
+                kind=AttachmentKind.IMAGE,
+                filename="only.jpg",
+                mime_type="image/jpeg",
+                data_b64=base64.b64encode(jpeg_bytes).decode("ascii"),
+            )
+        ],
+    )
+    assert len(image_only) == 1 and image_only[0]["type"] == "image"
+    assert image_only[0]["mime_type"] == "image/jpeg"
+
+
+async def test_prepare_outbound_items_uploads_large_and_overflow_files_via_fs_write(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(media_module, "_FILE_REF_THRESHOLD_BYTES", 100)
+    monkeypatch.setattr(media_module, "_INLINE_CHAT_BUDGET_BYTES", 120)
+    monkeypatch.setattr(media_module, "_FS_UPLOAD_CHUNK_BYTES", 40)
+
+    large_pdf = tmp_path / "big report.pdf"
+    pdf_data = b"%PDF" + bytes(range(101))
+    large_pdf.write_bytes(pdf_data)
+
+    img1 = tmp_path / "one.png"
+    img1_data = b"\x89PNG\r\n\x1a\n" + b"a" * 70
+    img1.write_bytes(img1_data)
+
+    img2 = tmp_path / "two.png"
+    img2_data = b"\x89PNG\r\n\x1a\n" + b"b" * 70
+    img2.write_bytes(img2_data)
+
+    calls: list[tuple[str, dict]] = []
+    wire = Wire()
+    wire.call_json.side_effect = lambda method, *, body=None, timeout=None: (
+        calls.append((method, body)) or {"ok": True}
+    )
+
+    items = await prepare_outbound_items(
+        wire,
+        "分析一下",
+        [
+            Attachment(
+                kind=AttachmentKind.FILE,
+                filename="big report.pdf",
+                mime_type="application/pdf",
+                local_path=str(large_pdf),
+                size_bytes=len(pdf_data),
+            ),
+            Attachment(
+                kind=AttachmentKind.IMAGE,
+                filename="one.png",
+                mime_type="image/png",
+                local_path=str(img1),
+                size_bytes=len(img1_data),
+            ),
+            Attachment(
+                kind=AttachmentKind.IMAGE,
+                filename="two.png",
+                mime_type="image/png",
+                local_path=str(img2),
+                size_bytes=len(img2_data),
+            ),
+        ],
+    )
+    assert items[0] == {"type": "text", "text": "分析一下"}
+    # Large PDF uploaded in 3 chunks (40 + 40 + 25) to staging .part then renamed.
+    assert items[1]["type"] == "file_ref"
+    assert items[1]["mime_type"] == "application/pdf"
+    assert items[1]["path"].startswith("workspace/user/files/big_report_0_")
+    assert items[1]["path"].endswith(".pdf")
+    # First image fits in inline budget (78 <= 120); second overflows (156 > 120) -> file_ref.
+    assert items[2]["type"] == "image" and items[2]["filename"] == "one.png"
+    assert items[3]["type"] == "file_ref" and items[3]["filename"] == "two.png"
+
+    pdf_writes = [body for method, body in calls[:3] if method == "fs.write"]
+    assert len(pdf_writes) == 3
+    staging_path = pdf_writes[0]["path"]
+    assert staging_path.startswith("workspace/user/files/.upload-")
+    assert staging_path.endswith(".part")
+    assert [w["overwrite"] for w in pdf_writes] == [True, False, False]
+    assert [w["append"] for w in pdf_writes] == [False, True, True]
+    assert [w["create_parent"] for w in pdf_writes] == [True, False, False]
+    assert b"".join(base64.b64decode(w["data_base64"]) for w in pdf_writes) == pdf_data
+    assert calls[3] == (
+        "fs.rename",
+        {
+            "source": staging_path,
+            "destination": items[1]["path"],
+            "create_parent": True,
+            "overwrite": True,
+        },
+    )
+
+
+async def test_prepare_outbound_items_cleans_staging_on_failed_upload(tmp_path, monkeypatch):
+    monkeypatch.setattr(media_module, "_FILE_REF_THRESHOLD_BYTES", 20)
+    monkeypatch.setattr(media_module, "_FS_UPLOAD_CHUNK_BYTES", 15)
+    file_path = tmp_path / "broken.bin"
+    file_path.write_bytes(b"x" * 35)
+
+    calls: list[tuple[str, dict]] = []
+    wire = Wire()
+
+    def fail_second(method, *, body=None, timeout=None):
+        calls.append((method, body))
+        if method == "fs.write" and body.get("append"):
+            raise sdk.GatewayError(500, "disk full")
+        return {"ok": True}
+
+    wire.call_json.side_effect = fail_second
+    with pytest.raises(sdk.GatewayError):
+        await prepare_outbound_items(
+            wire,
+            "",
+            [Attachment(kind=AttachmentKind.FILE, filename="broken.bin", local_path=str(file_path))],
+        )
+    assert calls[-1][0] == "fs.delete"
+    assert calls[-1][1]["path"] == calls[0][1]["path"]
+
+
+def test_chunked_noise_sender_roundtrips_310kb_payload_and_rejects_oversized():
+    initiator = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
+    responder = NoiseConnection.from_name(b"Noise_XX_25519_AESGCM_SHA256")
+    initiator.set_as_initiator()
+    responder.set_as_responder()
+    initiator.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
+    responder.set_keypair_from_private_bytes(Keypair.STATIC, os.urandom(32))
+    initiator.start_handshake()
+    responder.start_handshake()
+    responder.read_message(initiator.write_message(b""))
+    initiator.read_message(responder.write_message(b""))
+    responder.read_message(initiator.write_message(b""))
+
+    sent_frames: list[bytes] = []
+    fake_gw = SimpleNamespace(
+        noise=initiator,
+        ws=SimpleNamespace(send_bytes=sent_frames.append),
+        _send_lock=Lock(),
+    )
+    _install_chunked_sender(fake_gw)
+
+    # Exact issue #1 scale (~310 KiB image -> ~414 KiB base64 inside ServiceFrame).
+    big_frame = b"A" * 420_000
+    fake_gw._send_envelope(0, big_frame)
+
+    assert len(sent_frames) == 7
+    chunk_ids = set()
+    reassembled: dict[int, bytes] = {}
+    for expected_index, encrypted in enumerate(sent_frames):
+        assert len(encrypted) <= 65535
+        plain = bytes(responder.decrypt(encrypted))
+        nf = sdk.NoiseTransportFrame()
+        nf.ParseFromString(plain)
+        chunk_ids.add(nf.chunk_id)
+        assert nf.chunk_index == expected_index
+        assert nf.total_chunks == len(sent_frames)
+        reassembled[nf.chunk_index] = bytes(nf.payload)
+
+    assert len(chunk_ids) == 1
+    outer = sdk.ServiceRequest()
+    outer.ParseFromString(b"".join(reassembled[i] for i in range(len(sent_frames))))
+    assert outer.service == 0
+    assert outer.payload == big_frame
+
+    with pytest.raises(MuseGatewayError, match="传输上限"):
+        fake_gw._send_envelope(0, b"Z" * (0x1000000 + 1024))
+
+
+async def test_gateway_send_message_handles_image_only_turn_and_tracks_reply(
+    settings, wire, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(gateway_module, "_POLL_INTERVAL", 0.01)
+    monkeypatch.setenv("MUSE_NODE_ID", "unit-node")
+    gateway = MuseGateway(settings)
+
+    img_bytes = b"\xff\xd8\xff\xe0" + b"\x42" * 128
+    img_path = tmp_path / "photo.png"
+    img_path.write_bytes(img_bytes)
+
+    old = chat_event(10, text="旧消息")
+    user_upload = {
+        "event_name": "message.user",
+        "seq": 11,
+        "occurred_at_ms": AT_MS,
+        "payload": {
+            "role": "user",
+            "message_id": "msg-11",
+            "display_text": "[image:image/jpeg workspace/user/files/photo.png]",
+            "metadata": {
+                "attachments": [
+                    {"path": "workspace/user/files/photo.png", "mime_type": "image/jpeg"}
+                ]
+            },
+        },
+    }
+    assistant = chat_event(12, text="这是一张猫的照片。", reply_to_message_id="msg-11")
+    frames = [[old], [user_upload, assistant]]
+    polls = 0
+
+    def respond(method, *, body=None, timeout=None, **kwargs):
+        nonlocal polls
+        if method != "chat.history":
+            return wire.respond(method, body=body, **kwargs)
+        events = frames[min(polls, len(frames) - 1)]
+        polls += 1
+        return {"chat_events": list(reversed(events))}
+
+    wire.call_json.side_effect = respond
+    reply = await gateway.send_message(
+        "",
+        attachments=[
+            Attachment(
+                kind=AttachmentKind.IMAGE,
+                filename="photo.png",
+                mime_type="image/jpeg",
+                local_path=str(img_path),
+                size_bytes=len(img_bytes),
+            )
+        ],
+    )
+    wire._open.assert_called_once_with(
+        "chat.stream",
+        body={
+            "items": [
+                {
+                    "type": "image",
+                    "mime_type": "image/jpeg",
+                    "data_base64": base64.b64encode(img_bytes).decode("ascii"),
+                    "filename": "photo.png",
+                }
+            ],
+            "node_id": "unit-node",
+            "capabilities": {},
+        },
+    )
+    assert reply.text == "这是一张猫的照片。" and not reply.timed_out
+
+
+async def test_gateway_send_message_uploads_large_file_through_rpc_and_sends_file_ref(
+    settings, wire, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(gateway_module, "_POLL_INTERVAL", 0.01)
+    monkeypatch.setattr(media_module, "_FILE_REF_THRESHOLD_BYTES", 32)
+    monkeypatch.setattr(media_module, "_FS_UPLOAD_CHUNK_BYTES", 64)
+    monkeypatch.setenv("MUSE_NODE_ID", "unit-node")
+    gateway = MuseGateway(settings)
+
+    doc_bytes = b"hello large document content 1234567890!"
+    doc_path = tmp_path / "notes.txt"
+    doc_path.write_bytes(doc_bytes)
+
+    fs_calls: list[tuple[str, dict]] = []
+    old = chat_event(20, text="旧消息")
+    user_upload = chat_event(21, "user", "总结文件")
+    assistant = chat_event(22, text="已读取文件内容。", reply_to_message_id="msg-21")
+    frames = [[old], [user_upload, assistant]]
+    polls = 0
+
+    def respond(method, *, body=None, timeout=None, **kwargs):
+        nonlocal polls
+        if method.startswith("fs."):
+            fs_calls.append((method, body))
+            return {"ok": True}
+        if method != "chat.history":
+            return wire.respond(method, body=body, **kwargs)
+        events = frames[min(polls, len(frames) - 1)]
+        polls += 1
+        return {"chat_events": list(reversed(events))}
+
+    wire.call_json.side_effect = respond
+    reply = await gateway.send_message(
+        "总结文件",
+        attachments=[
+            Attachment(
+                kind=AttachmentKind.FILE,
+                filename="notes.txt",
+                mime_type="text/plain",
+                local_path=str(doc_path),
+                size_bytes=len(doc_bytes),
+            )
+        ],
+    )
+    # Fits in a single fs.write chunk (40 <= 64) -> writes directly to destination without fs.rename.
+    assert len(fs_calls) == 1 and fs_calls[0][0] == "fs.write"
+    written_path = fs_calls[0][1]["path"]
+    assert written_path.startswith("workspace/user/files/notes_0_")
+    assert written_path.endswith(".txt")
+    assert base64.b64decode(fs_calls[0][1]["data_base64"]) == doc_bytes
+    assert fs_calls[0][1]["overwrite"] is True and fs_calls[0][1]["append"] is False
+    wire._open.assert_called_once_with(
+        "chat.stream",
+        body={
+            "items": [
+                {"type": "text", "text": "总结文件"},
+                {
+                    "type": "file_ref",
+                    "mime_type": "text/plain",
+                    "path": written_path,
+                    "filename": "notes.txt",
+                },
+            ],
+            "node_id": "unit-node",
+            "capabilities": {},
+        },
+    )
+    assert reply.text == "已读取文件内容。" and not reply.timed_out
 
 
 async def test_gateway_send_progress_final_quiet_and_late_media(settings, wire, monkeypatch):

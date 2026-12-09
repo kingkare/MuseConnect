@@ -9,6 +9,7 @@ import mimetypes
 import os
 import re
 import secrets
+import struct
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Iterator
@@ -78,8 +79,47 @@ _PROXY_ENV = tuple(
 _NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
 _POLL_INTERVAL = 0.5
 _PAGE_SIZE = 50
+_NOISE_MAX_CHUNK = 65489
+_NOISE_MAX_CHUNKS = 256
+_NOISE_MAX_ASSEMBLY = 0x1000000  # 16 MiB
 _MAIL_DISABLED_CODES = ("email_not_enabled", "email_upstream_rejected", "emailMailboxNotFound")
 _T = TypeVar("_T")
+
+
+def _send_envelope_chunked(gw: Any, service_id: int, frame_bytes: bytes) -> None:
+    """Split large outbound ServiceRequests into NoiseTransportFrame chunks (<= 65489 B)."""
+    outer = sdk.ServiceRequest(service=service_id, payload=frame_bytes)
+    payload = outer.SerializeToString()
+    total = max(1, (len(payload) + _NOISE_MAX_CHUNK - 1) // _NOISE_MAX_CHUNK)
+    if total > _NOISE_MAX_CHUNKS or len(payload) > _NOISE_MAX_ASSEMBLY:
+        raise MuseGatewayError("附件体积过大，单次请求超出 Muse 网关传输上限。")
+    chunk_id = struct.unpack("<q", os.urandom(8))[0]
+    with gw._send_lock:
+        for index in range(total):
+            start = index * _NOISE_MAX_CHUNK
+            part = payload[start : start + _NOISE_MAX_CHUNK]
+            frame = sdk.NoiseTransportFrame(
+                chunk_id=chunk_id,
+                chunk_index=index,
+                total_chunks=total,
+                payload=part,
+            )
+            gw.ws.send_bytes(bytes(gw.noise.encrypt(frame.SerializeToString())))
+
+
+def _install_chunked_sender(gw: Any) -> Any:
+    """Equip a live muse-cli Gateway with multi-chunk outbound Noise framing."""
+    if (
+        hasattr(gw, "noise")
+        and hasattr(gw, "ws")
+        and hasattr(gw, "_send_lock")
+        and not getattr(gw, "_muse_connect_chunked_sender", False)
+    ):
+        gw._send_envelope = lambda service_id, frame_bytes: _send_envelope_chunked(
+            gw, service_id, frame_bytes
+        )
+        gw._muse_connect_chunked_sender = True
+    return gw
 
 
 def _object(value: Any) -> dict[str, Any]:
@@ -430,7 +470,9 @@ class MuseGateway(MuseClient):
                 parse_cookie_input("Cookie: " + sdk.load_cookies(os.fspath(path)))
             )
             with _proxy_environment(proxy):
-                gw = sdk.Gateway(cookies, vm_id=os.environ.get("MUSE_VM_ID") or None)
+                gw = _install_chunked_sender(
+                    sdk.Gateway(cookies, vm_id=os.environ.get("MUSE_VM_ID") or None)
+                )
         except MuseError:
             raise
         except Exception as exc:
@@ -767,6 +809,11 @@ class MuseGateway(MuseClient):
             lock = self._send_locks[session_id] = asyncio.Lock()
         async with lock:
             items = await prepare_outbound_items(self, text, attachments)
+            prompt = next(
+                (str(item.get("text") or "") for item in items if item.get("type") == "text"),
+                "",
+            )
+            has_attachments = any(item.get("type") != "text" for item in items)
 
             def send(gw: sdk.Gateway) -> int:
                 events, _ = _history_page(gw, session_id, 1)
@@ -777,7 +824,13 @@ class MuseGateway(MuseClient):
                 return max(map(_seq, events), default=0)
 
             baseline = await self._rpc("发送消息", send)
-            return await self._wait_for_reply(session_id, baseline, items[0]["text"], on_progress)
+            return await self._wait_for_reply(
+                session_id,
+                baseline,
+                prompt,
+                on_progress,
+                has_attachments=has_attachments,
+            )
 
     async def _wait_for_reply(
         self,
@@ -785,6 +838,8 @@ class MuseGateway(MuseClient):
         baseline: int,
         prompt: str,
         on_progress: ProgressCallback | None,
+        *,
+        has_attachments: bool = False,
     ) -> MuseReply:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self.settings.muse_reply_timeout_sec
@@ -819,7 +874,16 @@ class MuseGateway(MuseClient):
                 payload = _object(event.get("payload"))
                 role, text = _role(event), _event_text(event)
                 mid = _text(sdk_cli.fmt_event(event)["message_id"])
-                if role == "user" and text == prompt.strip() and mid:
+                if role == "user" and mid and (
+                    text == prompt.strip()
+                    or (
+                        has_attachments
+                        and (
+                            bool(attachment_resources(event))
+                            or _UPLOAD_PLACEHOLDER_RE.sub("", text).strip() == prompt.strip()
+                        )
+                    )
+                ):
                     own_message_ids.add(mid)
                 if role != "assistant":
                     continue
