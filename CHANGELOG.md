@@ -4,6 +4,24 @@
 
 ---
 
+## [0.5.3] - 2026-12-10
+
+### 修复与新增（Fixed & Added）
+- **原生入方向图片与文件传输给 Muse（修复 #1）**：
+  - 实现 Muse 官方 `chat.stream` 多模态 item 与 `HatchGatewayFs` 分片上传协议：图片（≤ 10 MiB）自动基于魔数嗅探真实 MIME（兼容 QQ `.png` 实为 JPEG 的图片）以内联 `image` item 发送；中小文件（< 10 MiB）以内联 `file` item 发送；大文件（≥ 10 MiB，上限 100 MiB）或超单次预算的多图自动通过 512 KiB 分片 `fs.write`（多片 `.part` 暂存 + `fs.rename` 原子落盘）写入 `workspace/user/files/...` 并以 `file_ref` 发送。
+  - 为 `muse-cli` 网关补齐出方向 **Noise 多片分帧**（`NoiseTransportFrame` 单片 ≤ 65489 B、上限 256 片 / 16 MiB），彻底解决大图/文件发送触发 Noise 64 KiB 单帧上限的问题。
+  - 修复纯图片/纯文件（无配文）消息在 `MuseGateway.send_message` 与 `_wait_for_reply` 中的回执匹配。
+- **全平台入方向文件与多媒体接收补全**：
+  - **QQ OneBot v11**：新增支持私聊 `offline_file` / `friend_file` 通知事件与伴随 `[CQ:file]` 消息防重复去重；补齐跨容器文件下载回退链（`get_file` → `get_private_file_url` / `get_group_file_url`）；新增支持入方向 `video` 消息段。
+  - **飞书 / 钉钉 / 官方 QQ Bot**：补齐飞书 `media` 视频、钉钉 `video` 与富文本内嵌文件/视频，以及官方 QQ Bot 音视频附件类型识别（6 大 IM 均已打通图片/文件/媒体上传）。
+  - **ACP v1**：新增解析并透传 IDE `image` 与二进制 `resource.blob` 内容块（兼容本地模式与远程 HTTP 桥接，并在服务端剥离不可信 `local_path`），声明 `promptCapabilities.image = true`。
+- **Muse 云端工作区直传与 beUI 控制台上传升级**：
+  - 新增 `MuseClient.upload_file()` 与 `POST /api/info/files/upload`（`multipart/form-data`，支持多文件直传至 `workspace/user/files/...`）。
+  - **信息查询 → 会话文件** 新增「上传文件」按钮与一键「复制路径」（`sandbox://workspace/user/files/...`）。
+  - **对话台** 新增对话区拖拽上传（含高亮释放遮罩）、输入框 Ctrl+V 粘贴截图/文件与待发送附件体积显示。
+
+---
+
 ## [0.5.2] - 2026-12-09
 
 ### 修复与优化（Fixed & Improved）

@@ -1028,7 +1028,7 @@ wheels = [
 
 [[package]]
 name = "muse-connect"
-version = "0.5.2"
+version = "0.5.3"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol" },
