@@ -131,6 +131,17 @@ export interface SettingsView {
     tools_enabled: boolean;
     max_prompt_chars: number;
     side_idle_hours: number;
+    files_enabled: boolean;
+    file_max_bytes: number;
+    file_total_bytes: number;
+    file_ttl_hours: number;
+    conversations_enabled: boolean;
+    lock_timeout_sec: number;
+    tool_validation: boolean;
+    tool_repair_retries: number;
+    rate_limit_per_min: number;
+    max_concurrency: number;
+    retry_max: number;
   };
 }
 
@@ -318,6 +329,7 @@ export interface AcpCleanupResponse {
 
 export interface CompatSession {
   conversation_key: string;
+  conversation_id: string;
   session_id: SessionId;
   mode: "side" | "main";
   title: string;
@@ -338,12 +350,20 @@ export interface CompatStatus {
   models: { id: string; mode: CompatMode | "default"; description: string }[];
   endpoints: string[];
   sessions: CompatSession[];
-  stats: { requests_total: number; active_requests: number; errors_total: number };
+  files: { count: number; bytes: number };
+  stats: {
+    requests_total: number;
+    active_requests: number;
+    errors_total: number;
+    rate_limited_total: number;
+    retried_total: number;
+  };
 }
 
 export interface CompatCleanupResponse {
   ok: boolean;
   removed: number;
+  files_removed: number;
 }
 
 export type ProxyScope = "muse" | "telegram" | "stt" | "tts" | "onebot_media";

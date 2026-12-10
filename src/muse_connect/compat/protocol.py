@@ -76,8 +76,9 @@ def _chat_usage(result: CompatResult) -> dict[str, int]:
 
 
 class WireResponse:
-    def __init__(self, request: CompatRequest) -> None:
+    def __init__(self, request: CompatRequest, conversation_id: str | None = None) -> None:
         self.request = request
+        self.conversation = {"conversation_id": conversation_id} if conversation_id is not None else {}
         self.id = _RESPONSE_PREFIX[request.protocol] + uuid4().hex
         self.created = int(time())
         self._sequence = count()
@@ -111,6 +112,7 @@ class WireResponse:
                 }
             ],
             "usage": _chat_usage(result),
+            **self.conversation,
         }
 
     def opening(self, input_tokens: int) -> str:
@@ -125,7 +127,9 @@ class WireResponse:
 
     def error(self, error: CompatError) -> str:
         if self.request.protocol == "responses":
-            return self._response_event("error", code=error.code, message=str(error), param=None)
+            return self._response_event(
+                "error", code=error.code, message=str(error), param=error.param, muse_action=error.action
+            )
         return _sse(error.payload(self.request.protocol), "error")
 
     def completion(self, result: CompatResult) -> Iterator[str]:
@@ -154,13 +158,21 @@ class WireResponse:
         }
         if self.request.include_usage:
             chunk["usage"] = usage
+        if finish_reason is not None or usage is not None:
+            chunk.update(self.conversation)
         return _sse(chunk)
 
     def _chat_stream(self, result: CompatResult) -> Iterator[str]:
         for text in _deltas(result.text):
             yield self._chat_chunk({"content": text})
         for index, call in enumerate(result.calls):
-            yield self._chat_chunk({"tool_calls": [{"index": index, **_openai_call(call)}]})
+            initial = _openai_call(call)
+            initial["function"]["arguments"] = ""
+            yield self._chat_chunk({"tool_calls": [{"index": index, **initial}]})
+            for arguments in _deltas(call.arguments):
+                yield self._chat_chunk(
+                    {"tool_calls": [{"index": index, "function": {"arguments": arguments}}]}
+                )
         yield self._chat_chunk({}, finish_reason="tool_calls" if result.calls else "stop")
         if self.request.include_usage:
             yield self._chat_chunk(usage=_chat_usage(result))
@@ -188,6 +200,7 @@ class WireResponse:
                 "cache_creation_input_tokens": 0,
                 "cache_read_input_tokens": 0,
             },
+            **self.conversation,
         }
 
     def _claude_stream(self, result: CompatResult) -> Iterator[str]:
@@ -207,11 +220,12 @@ class WireResponse:
                 yield _event(
                     "content_block_start", index=index, content_block={**block, "input": {}}
                 )
-                yield _event(
-                    "content_block_delta",
-                    index=index,
-                    delta={"type": "input_json_delta", "partial_json": part.arguments},
-                )
+                for arguments in _deltas(part.arguments):
+                    yield _event(
+                        "content_block_delta",
+                        index=index,
+                        delta={"type": "input_json_delta", "partial_json": arguments},
+                    )
             yield _event("content_block_stop", index=index)
         yield _event(
             "message_delta",
@@ -221,7 +235,7 @@ class WireResponse:
             },
             usage={"input_tokens": result.input_tokens, "output_tokens": result.output_tokens},
         )
-        yield _event("message_stop")
+        yield _event("message_stop", **self.conversation)
 
     def _response(
         self, output: list[dict[str, Any]], result: CompatResult | None = None
@@ -238,7 +252,7 @@ class WireResponse:
             "incomplete_details": None,
             "instructions": None,
             "metadata": {},
-            "parallel_tool_calls": True,
+            "parallel_tool_calls": self.request.parallel_tool_calls,
             "tool_choice": {"type": "function", "name": choice.name}
             if choice.name
             else choice.mode,
@@ -261,6 +275,7 @@ class WireResponse:
                 "output_tokens_details": {"reasoning_tokens": 0},
                 "total_tokens": result.input_tokens + result.output_tokens,
             },
+            **self.conversation,
         }
 
     def _response_event(self, event: str, **data: Any) -> str:
@@ -292,9 +307,10 @@ class WireResponse:
                 yield self._response_event(
                     "response.output_item.added", output_index=index, item=start
                 )
-                yield self._response_event(
-                    "response.function_call_arguments.delta", **event_data, delta=item["arguments"]
-                )
+                for arguments in _deltas(item["arguments"]):
+                    yield self._response_event(
+                        "response.function_call_arguments.delta", **event_data, delta=arguments
+                    )
                 yield self._response_event(
                     "response.function_call_arguments.done",
                     **event_data,

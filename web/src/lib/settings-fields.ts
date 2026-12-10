@@ -19,7 +19,7 @@ export type SettingField<Key extends string = string> = {
   | { kind: "secret"; multiple?: boolean }
   | { kind: "switch" }
   | { kind: "select"; options: ReadonlyArray<readonly [value: string, label: string]> }
-  | { kind: "number"; min: number; max: number; integer?: boolean }
+  | { kind: "number"; min: number; max: number; integer?: boolean; unit?: "bytes" }
 );
 
 export const accessFields = [
@@ -41,6 +41,50 @@ export const compatModeLabels = {
   main: "主对话",
   ephemeral: "临时对话",
 } satisfies Record<CompatMode, string>;
+
+export const apiSettingsFields = {
+  enabled: { key: "enabled", label: "启用", kind: "switch", hint: "允许客户端连接 /v1 接口。" },
+  keys: { key: "keys", label: "API 密钥", kind: "secret", multiple: true, wide: true,
+    hint: "多个密钥用逗号分隔；未配置时仅 ADMIN_TOKEN 可用。" },
+  basics: [
+    { key: "default_mode", label: "默认会话模式", kind: "select", hint: "使用 muse 模型时采用此模式。",
+      options: [
+        ["side", `${compatModeLabels.side}（推荐，相互隔离）`],
+        ["main", `${compatModeLabels.main}（与 IM、网页共享）`],
+        ["ephemeral", `${compatModeLabels.ephemeral}（用后即删）`],
+      ] },
+    { key: "max_prompt_chars", label: "最大提示词长度（字符）", kind: "number", min: 4000, max: 2000000, integer: true,
+      hint: "达到上限时优先保留最新用户消息。" },
+  ],
+  files: [
+    { key: "files_enabled", label: "启用文件上传", kind: "switch", hint: "让客户端上传并在对话中引用文件。" },
+    { key: "file_max_bytes", label: "单文件上限（字节）", kind: "number", min: 1024, max: 33554432, integer: true, unit: "bytes",
+      hint: "适用于每个 API 上传文件。" },
+    { key: "file_total_bytes", label: "总容量（字节）", kind: "number", min: 1024, max: 536870912, integer: true, unit: "bytes",
+      hint: "按 API 密钥分别计算，包含尚未到期的文件。" },
+    { key: "file_ttl_hours", label: "保留时长（小时）", kind: "number", min: 1, max: 720, integer: true,
+      hint: "从上传时起算，到期自动删除。" },
+  ],
+  tools: [
+    { key: "tools_enabled", label: "启用工具调用", kind: "switch", hint: "将 Claude Code 等客户端的工具调用转换为文本协议。" },
+    { key: "tool_validation", label: "校验工具参数", kind: "switch", hint: "按工具定义检查模型返回的参数。" },
+    { key: "tool_repair_retries", label: "校验失败修复重试次数", kind: "number", min: 0, max: 3, integer: true,
+      hint: "参数校验失败时，让模型重新生成；0 表示跳过修复。" },
+  ],
+  sessions: [
+    { key: "conversations_enabled", label: "启用 conversation_id", kind: "switch", hint: "让客户端通过会话 ID 继续同一场 Muse 对话。" },
+    { key: "lock_timeout_sec", label: "会话锁等待（秒）", kind: "number", min: 1, max: 900, integer: true,
+      hint: "同一会话正处理请求时，新请求最多等待的时间。" },
+    { key: "rate_limit_per_min", label: "每分钟限速（请求数）", kind: "number", min: 0, max: 6000, integer: true,
+      hint: "按 API 密钥限制过去 60 秒的请求数；0 表示不限。" },
+    { key: "max_concurrency", label: "最大并发", kind: "number", min: 1, max: 64, integer: true,
+      hint: "同时处理的 API 请求数上限。" },
+    { key: "retry_max", label: "失败请求最大重试次数", kind: "number", min: 0, max: 5, integer: true,
+      hint: "仅重试发送给 Muse 前可恢复的失败；0 表示关闭。" },
+    { key: "side_idle_hours", label: "空闲旁支清理（小时）", kind: "number", min: 0, max: 8760, integer: true,
+      hint: "旁支空闲超过此时长后清理；0 表示不清理。" },
+  ],
+} as const;
 
 const ttsProviderOptions = [
   ["edge", "Edge TTS（免费内置）"],
@@ -175,18 +219,8 @@ export const settingsFields = {
   ],
   update: [{ key: "repo", label: "GitHub 更新仓库", kind: "text", placeholder: "znc15/MuseConnect", hint: "填写 owner/repo，例如 znc15/MuseConnect。" }],
   api: [
-    { key: "enabled", label: "启用", kind: "switch" },
-    { key: "keys", label: "API 密钥", kind: "secret", multiple: true, wide: true,
-      hint: "多个密钥用逗号分隔；未配置时仅 ADMIN_TOKEN 可用。" },
-    { key: "default_mode", label: "默认会话模式", kind: "select", hint: "使用 muse 模型时采用此模式。",
-      options: [
-        ["side", `${compatModeLabels.side}（推荐，相互隔离）`],
-        ["main", `${compatModeLabels.main}（与 IM、网页共享）`],
-        ["ephemeral", `${compatModeLabels.ephemeral}（用后即删）`],
-      ] },
-    { key: "tools_enabled", label: "启用工具调用", kind: "switch", hint: "将 Claude Code 等客户端的工具调用转换为文本协议。" },
-    { key: "max_prompt_chars", label: "最大提示词长度（字符）", kind: "number", min: 4000, max: 2000000, integer: true },
-    { key: "side_idle_hours", label: "空闲旁支清理（小时）", kind: "number", min: 0, max: 8760, integer: true, hint: "0 表示不清理。" },
+    apiSettingsFields.enabled, apiSettingsFields.keys, ...apiSettingsFields.basics,
+    ...apiSettingsFields.files, ...apiSettingsFields.tools, ...apiSettingsFields.sessions,
   ],
 } as const satisfies { [S in SettingsSection]: readonly SettingField<keyof SettingsSections[S] & string>[] };
 

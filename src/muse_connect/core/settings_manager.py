@@ -102,7 +102,24 @@ _SECTION_FIELDS = {
         "warm_pool_size",
     ),
     "api": _prefixed(
-        "api", "enabled", "keys", "default_mode", "tools_enabled", "max_prompt_chars", "side_idle_hours"
+        "api",
+        "enabled",
+        "keys",
+        "default_mode",
+        "tools_enabled",
+        "max_prompt_chars",
+        "side_idle_hours",
+        "files_enabled",
+        "file_max_bytes",
+        "file_total_bytes",
+        "file_ttl_hours",
+        "conversations_enabled",
+        "lock_timeout_sec",
+        "tool_validation",
+        "tool_repair_retries",
+        "rate_limit_per_min",
+        "max_concurrency",
+        "retry_max",
     ),
     "update": {"repo": "update_check_repo"},
 }
@@ -146,6 +163,14 @@ _RANGES = {
     "acp_warm_pool_size": (0, 10),
     "api_max_prompt_chars": (4000, 2000000),
     "api_side_idle_hours": (0, 8760),
+    "api_file_max_bytes": (1024, 33554432),
+    "api_file_total_bytes": (1024, 536870912),
+    "api_file_ttl_hours": (1, 720),
+    "api_lock_timeout_sec": (1, 900),
+    "api_tool_repair_retries": (0, 3),
+    "api_rate_limit_per_min": (0, 6000),
+    "api_max_concurrency": (1, 64),
+    "api_retry_max": (0, 5),
 }
 _ONEBOT_CONNECTION_FIELDS = {"onebot_enabled", "onebot_mode", "onebot_forward_ws_url"}
 _REPO_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")

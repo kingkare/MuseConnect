@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+from jsonschema.protocols import Validator
+
 from muse_connect.acp.parser import StreamingToolParser
+from muse_connect.compat.audit import redacted_log
 from muse_connect.compat.schema import (
     CompatCall,
     CompatError,
@@ -18,6 +22,7 @@ from muse_connect.compat.schema import (
     estimate_tokens,
     json_text,
 )
+from muse_connect.compat.tool_validation import InvalidToolReply, violations
 from muse_connect.models import Attachment, AttachmentKind
 
 _TRUNCATED = "[部分上下文已截断]"
@@ -26,12 +31,14 @@ _RESULT_LIMIT = 12_000
 _NO_TOOLS = "本轮没有可用的客户端工具；请直接用文本回复。"
 _TOOL_END = "</muse_tool>"
 _EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
 class ToolPolicy:
     request: CompatRequest
     enabled: bool
+    validators: dict[str, Validator] = field(default_factory=dict)
 
     @property
     def names(self) -> set[str]:
@@ -41,7 +48,8 @@ class ToolPolicy:
         return {tool.name for tool in self.request.tools if not choice or tool.name == choice}
 
     def preamble(self) -> str:
-        if not self.names:
+        names = self.names
+        if not names:
             return ""
         lines = [
             "客户端工具（以本轮清单为准）：调用工具时，使用以下格式并提供有效的 JSON 对象：",
@@ -52,7 +60,11 @@ class ToolPolicy:
             lines.append(f"本轮必须调用 {self.request.tool_choice.name}。")
         elif self.request.tool_choice.mode == "required":
             lines.append("本轮必须调用至少一个工具。")
+        if not self.request.parallel_tool_calls:
+            lines.append("本轮最多调用一个工具。")
         for tool in self.request.tools:
+            if tool.name not in names:
+                continue
             lines.append(
                 f"- {tool.name}: {tool.description}\n  JSON Schema: {json_text(tool.schema)}"
             )
@@ -165,14 +177,22 @@ class Transcript:
     def tools_hash(self) -> str:
         return digest(self.preamble)
 
-    def _full(self) -> list[PromptChunk]:
+    def _full(self, *, reset_tools: bool = False) -> list[PromptChunk]:
         first = self.request.leading_system_count
-        tools = [PromptChunk(self.preamble, preamble=True)] if self.preamble else []
+        preamble = self.preamble or (_NO_TOOLS if reset_tools else "")
+        tools = [PromptChunk(preamble, preamble=True)] if preamble else []
         return [
             *self.system,
             *tools,
-            *(chunk for group in self.messages[first:] for chunk in group),
+            *self._message_chunks(first),
         ]
+
+    def _message_chunks(self, start: int) -> list[PromptChunk]:
+        chunks = [chunk for group in self.messages[start:-1] for chunk in group]
+        if start < len(self.messages):
+            chunks.extend(PromptChunk(f"context:\n{text}") for text in self.request.context)
+            chunks.extend(self.messages[-1])
+        return chunks
 
     def input_tokens(self) -> int:
         chunks = self._full()
@@ -181,16 +201,23 @@ class Transcript:
         )
 
     def payload(
-        self, limit: int, *, start: int | None, tools_changed: bool = False
+        self,
+        limit: int,
+        *,
+        start: int | None,
+        tools_changed: bool = False,
+        system_changed: bool = False,
     ) -> tuple[str, list[Attachment]]:
         if start is None:
-            chunks = self._full()
+            chunks = self._full(reset_tools=tools_changed)
         else:
-            chunks = [chunk for group in self.messages[start:] for chunk in group]
+            chunks = self._message_chunks(start)
             if not chunks:
                 raise CompatError("请提供新的用户消息或工具结果。")
             if tools_changed:
                 chunks.insert(0, PromptChunk(self.preamble or _NO_TOOLS, preamble=True))
+            if system_changed:
+                chunks[:0] = self.system
         if sum(len(chunk.text) + 2 for chunk in chunks) - 2 > limit:
             chunks = _fit(chunks, limit)
         return "\n\n".join(chunk.text for chunk in chunks), [
@@ -233,6 +260,9 @@ def parse_reply(text: str, policy: ToolPolicy, input_tokens: int) -> CompatResul
         return CompatResult((text,), input_tokens, output_tokens)
     parser = StreamingToolParser()
     parts: list[str | CompatCall] = []
+    issues: list[str] = []
+    accepted = 0
+    dropped = False
 
     def append_text(value: str) -> None:
         if value:
@@ -249,17 +279,42 @@ def parse_reply(text: str, policy: ToolPolicy, input_tokens: int) -> CompatResul
         parsed = parser.feed(section + (_TOOL_END if i < len(sections) - 1 else ""))
         append_text(parsed.visible_text)
         for call in parsed.tool_calls:
-            if call.name in allowed and "_parse_error" not in call.arguments:
+            if call.name not in allowed:
+                append_text(call.raw)
+                continue
+            broken = (
+                "_parse_error" in call.arguments
+                and call.arguments.get("_raw") == call.raw.partition(">")[2][: -len(_TOOL_END)]
+            )
+            arguments = None
+            if not broken:
                 try:
                     arguments = json_text(call.arguments)
                     arguments.encode("utf-8")
                 except (ValueError, RecursionError):
-                    pass
-                else:
-                    parts.append(CompatCall(prefix + uuid4().hex, call.name, arguments))
-                    continue
-            append_text(call.raw)
+                    arguments = None
+            validator = policy.validators.get(call.name)
+            if arguments is None and validator is None:
+                append_text(call.raw)
+                continue
+            if accepted and not policy.request.parallel_tool_calls:
+                dropped = True
+                continue
+            accepted += 1
+            failures = (
+                ["参数须为有效的 JSON 对象"] if arguments is None
+                else violations(validator, call.arguments) if validator is not None
+                else []
+            )
+            if failures:
+                issues.append(f"第 {accepted} 个调用：{'、'.join(failures)}。")
+            elif arguments is not None:
+                parts.append(CompatCall(prefix + uuid4().hex, call.name, arguments))
     append_text(parser.flush().visible_text)
+    if dropped:
+        redacted_log(_LOG, logging.INFO, "已丢弃超出单次工具调用限制的调用。", policy.request.protocol)
+    if issues:
+        raise InvalidToolReply(issues)
     return CompatResult(tuple(parts) or ("",), input_tokens, output_tokens)
 
 

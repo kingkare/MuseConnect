@@ -841,6 +841,7 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .api-sections { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .api-access-page .page-actions { gap: 8px; }
 .api-snapshot { font-variant-numeric: tabular-nums; }
+.api-snapshot .info-kpi-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 .api-disabled {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
@@ -860,6 +861,7 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .api-tab-track .api-tab { min-height: 31px; font-size: 13px; font-weight: 690; }
 .api-url-grid, .api-snippet-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .api-url-grid, .api-snippet-grid[data-pair="true"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.api-snippet-grid > .api-preview:first-child:nth-last-child(odd) { grid-column: 1 / -1; }
 .api-url-grid { margin-top: 14px; }
 .api-url {
   display: grid;
@@ -876,6 +878,7 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .api-supporting { margin-top: 9px; color: var(--muted-foreground); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .api-supporting code { color: var(--primary); font: 12px/1.55 var(--font-mono); }
 .api-config .api-snippet-pane { margin-top: 11px; }
+.api-snippet-note { margin-block: 0 8px; }
 .api-model-table { width: 100%; table-layout: fixed; margin-top: 9px; font-size: 13px; text-align: start; overflow-wrap: anywhere; }
 .api-model-table :is(th, td) { padding: 8px 9px; border-bottom: 1px solid var(--border); text-align: start; vertical-align: top; }
 .api-model-table thead { color: var(--muted-foreground); background: var(--background); }
@@ -903,7 +906,8 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .api-session-key { display: flex; gap: 6px; }
 .api-session-name code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
 .api-session-name :is(span, svg) { flex: none; }
-.api-session-name .api-session-id { max-width: 100%; justify-content: flex-start; padding-inline: 6px; border-radius: 7px; background: var(--muted); margin-top: 5px; }
+.api-session-ids { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; margin-top: 5px; }
+.api-session-name .api-session-id { max-width: 100%; justify-content: flex-start; padding-inline: 6px; border-radius: 7px; background: var(--muted); }
 .api-session-id:hover { color: var(--primary); background: var(--selected); }
 .api-session-meta {
   grid-area: meta;
@@ -916,8 +920,23 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .api-session-meta time { font-variant-numeric: tabular-nums; }
 .api-session-delete { grid-area: delete; }
 
+@container info-snapshot (max-width: 810px) {
+  .api-snapshot .info-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .api-file-kpi { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 10px; }
+  .api-file-kpi dt { margin-bottom: 0; }
+  .api-file-kpi dd { display: flex; align-items: baseline; gap: 8px; }
+}
 @container api-config (max-width: 700px) {
   .api-url-grid, .api-snippet-grid[data-pair="true"] { grid-template-columns: minmax(0, 1fr); }
+}
+@container api-config (max-width: 620px) {
+  .api-config .api-tab-rail { width: 100%; }
+  .api-config .api-tab-track { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); width: 100%; border-radius: 10px; }
+  .api-tab-track > div { grid-column: span 3; min-width: 0; }
+  .api-tab-track > div:nth-child(-n+3) { grid-column: span 4; }
+  .api-tab-track .api-tab { width: 100%; min-height: 36px; padding-inline: 4px; }
+  /* The pill's horizontal label mask must not recolor tabs in the other row. */
+  .api-tab-track .api-tab[aria-selected="false"] > [data-tabs-label] { visibility: hidden; }
 }
 @container api-sessions (max-width: 820px) {
   .api-session-row { grid-template: "name delete" auto "meta meta" auto / minmax(0, 1fr) auto; }
@@ -933,9 +952,7 @@ textarea.cookie-input { -webkit-text-security: disc; }
 @media (max-width: 480px) {
   .api-disabled { grid-template-columns: auto minmax(0, 1fr); }
   .api-disabled .action-button { grid-column: 2; justify-self: start; }
-  .api-config .api-tab-rail { width: 100%; }
-  .api-config .api-tab-track { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
-  .api-tab-track .api-tab { width: 100%; min-height: 39px; padding-inline: 3px; font-size: 12px; }
+  .api-tab-track .api-tab { min-height: 39px; font-size: 12px; }
   .api-model-table :is(th, td) { padding-inline: 4px; }
   .api-model-table th:first-child { width: 33%; }
   .api-model-table th:nth-child(2) { width: 24%; }
@@ -1125,6 +1142,12 @@ textarea.cookie-input { -webkit-text-security: disc; }
 .settings-access-heading h3 { font-size: 14px; font-weight: 760; }
 .settings-access-heading p { color: var(--muted-foreground); font-size: 12px; }
 .settings-access .settings-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.settings-api-group { container: settings-api-group / inline-size; display: grid; gap: 10px; border-top: 1px solid var(--border); padding-top: 13px; }
+.settings-api-group h3 { font-size: 14px; font-weight: 760; }
+@container settings-api-group (min-width: 800px) {
+  .settings-api-group .settings-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .settings-api-group[data-group="files"] .settings-fields { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
 .settings-secret-state { display: flex; justify-content: space-between; align-items: center; gap: 4px; font-size: 12px; }
 .settings-secret-state p { display: flex; align-items: flex-start; gap: 5px; min-width: 0; color: var(--muted-foreground); line-height: 1.4; }
 .settings-secret-state p > svg { flex: none; margin-top: 1px; color: var(--primary); }

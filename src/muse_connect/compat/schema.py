@@ -4,19 +4,30 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Literal
 
 Protocol = Literal["openai", "anthropic", "responses"]
+MuseAction = Literal["retry", "new_session", "manual"]
 Role = Literal["system", "developer", "user", "assistant", "tool"]
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _IMAGE_MIME = re.compile(r"image/[a-z0-9][a-z0-9.+-]{0,63}")
 
 
 class CompatError(Exception):
-    def __init__(self, message: str, status: int = 400, code: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        status: int = 400,
+        code: str | None = None,
+        *,
+        action: MuseAction | None = None,
+        param: str | None = None,
+        retry_after: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.error_type = {
@@ -24,17 +35,39 @@ class CompatError(Exception):
             401: "authentication_error",
             403: "permission_error",
             404: "not_found_error",
+            409: "invalid_request_error",
             413: "request_too_large",
+            429: "rate_limit_error",
         }.get(status, "api_error")
         self.code = code or self.error_type
+        self.action: MuseAction = action or ("retry" if status in {429, 502, 503, 504} else "manual")
+        self.param = param
+        self.headers = {"Retry-After": str(retry_after)} if retry_after is not None else {}
 
     def payload(self, protocol: Protocol) -> dict[str, Any]:
-        error = {"type": self.error_type, "message": str(self)}
+        error = {"type": self.error_type, "message": str(self), "muse_action": self.action}
+        if self.param is not None:
+            error["param"] = self.param
         if protocol == "anthropic":
             return {"type": "error", "error": error}
         if self.status in {404, 413}:
             error["type"] = "invalid_request_error"
         return {"error": {**error, "code": self.code}}
+
+
+def _invalid_constant(_value: str) -> Any:
+    raise ValueError
+
+
+def _finite_float(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError
+    return parsed
+
+
+def load_json(value: str | bytes | bytearray) -> Any:
+    return json.loads(value, parse_constant=_invalid_constant, parse_float=_finite_float)
 
 
 def json_text(value: Any) -> str:
@@ -103,13 +136,21 @@ def messages_hash(messages: tuple[CompatMessage, ...]) -> str:
 class CompatTool:
     name: str
     description: str
-    schema: dict[str, Any]
+    schema: dict[str, Any] | bool
+    param: str
 
 
 @dataclass(frozen=True, slots=True)
 class ToolChoice:
     mode: Literal["auto", "none", "required"] = "auto"
     name: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class PromptFiles:
+    system: str = ""
+    user: str = ""
+    context: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +164,8 @@ class CompatRequest:
     client_hint: str
     stream: bool
     include_usage: bool
+    parallel_tool_calls: bool = True
+    context: tuple[str, ...] = ()
 
     @property
     def leading_system_count(self) -> int:
@@ -348,7 +391,7 @@ def _responses_input(value: Any) -> tuple[CompatMessage, ...]:
 def _parse_tools(value: Any, protocol: Protocol) -> tuple[CompatTool, ...]:
     tools = []
     names: set[str] = set()
-    for item in _array(value, "tools"):
+    for i, item in enumerate(_array(value, "tools")):
         data = _object(item, "工具定义")
         if protocol == "responses" and data.get("type") != "function":
             continue  # Hosted tools have no local representation.
@@ -360,14 +403,19 @@ def _parse_tools(value: Any, protocol: Protocol) -> tuple[CompatTool, ...]:
             continue
         name = _named_tool(data.get("name"))
         if name in names:
-            raise CompatError("工具名称须唯一。")
+            raise CompatError("工具名称须唯一。", code="duplicate_tool_name")
         names.add(name)
-        schema = data.get("input_schema" if protocol == "anthropic" else "parameters")
+        field = "input_schema" if protocol == "anthropic" else "parameters"
+        param = f"tools[{i}].{'function.' if protocol == 'openai' else ''}{field}"
+        schema = data.get(field)
+        if schema is not None and not isinstance(schema, (dict, bool)):
+            raise CompatError("工具 JSON Schema 须为对象或布尔值。", code="invalid_tool_schema", param=param)
         tools.append(
             CompatTool(
                 name,
                 _text(data.get("description"), "工具描述", optional=True),
-                {} if schema is None else _object(schema, "工具 JSON Schema"),
+                {} if schema is None else schema,
+                param,
             )
         )
     return tuple(tools)
@@ -392,13 +440,15 @@ def _tool_choice(value: Any, tools: tuple[CompatTool, ...]) -> ToolChoice:
     raise CompatError("请检查 tool_choice 和 tools。")
 
 
-def parse_request(body: dict[str, Any], protocol: Protocol) -> CompatRequest:
+def parse_request(
+    body: dict[str, Any], protocol: Protocol, files: PromptFiles = PromptFiles()
+) -> CompatRequest:
     model = _text(body.get("model"), "model")
     if not model.strip() or len(model) > 200:
         raise CompatError("请填写有效的 model。")
     if protocol == "responses":
         system = _text(body.get("instructions"), "instructions", optional=True)
-        messages = _responses_input(body.get("input"))
+        messages = _responses_input(body.get("input", [] if files.user else None))
     else:
         system = ""
         if protocol == "anthropic":
@@ -408,8 +458,15 @@ def parse_request(body: dict[str, Any], protocol: Protocol) -> CompatRequest:
             system = "\n".join(part for part in parts if isinstance(part, str))
         messages = tuple(
             _message(_object(item, "消息"), protocol)
-            for item in _array(body.get("messages"), "messages")
+            for item in _array(body.get("messages", [] if files.user else None), "messages")
         )
+    if files.system:
+        system = "\n\n".join(filter(None, (files.system, system)))
+    if files.user:
+        if messages and messages[-1].role == "user":
+            messages = (*messages[:-1], CompatMessage("user", (*messages[-1].parts, files.user)))
+        else:
+            messages = (*messages, CompatMessage("user", (files.user,)))
     if not any(msg.parts and msg.role not in {"system", "developer"} for msg in messages):
         raise CompatError("请提供至少一条消息。")
     metadata = body.get("metadata")
@@ -421,14 +478,24 @@ def parse_request(body: dict[str, Any], protocol: Protocol) -> CompatRequest:
     tools = _parse_tools([] if body.get("tools") is None else body["tools"], protocol)
     options = body.get("stream_options")
     stream = body.get("stream")
+    choice = body.get("tool_choice")
+    if protocol == "anthropic":
+        parallel = not (
+            isinstance(choice, dict)
+            and _flag(choice.get("disable_parallel_tool_use", False), "disable_parallel_tool_use")
+        )
+    else:
+        parallel = _flag(body.get("parallel_tool_calls", True), "parallel_tool_calls")
     return CompatRequest(
         protocol,
         model,
         messages,
         system,
         tools,
-        _tool_choice(body.get("tool_choice"), tools),
+        _tool_choice(choice, tools),
         hint if isinstance(hint, str) else "",
         False if stream is None else _flag(stream, "stream"),
         isinstance(options, dict) and options.get("include_usage") is True,
+        parallel,
+        files.context,
     )

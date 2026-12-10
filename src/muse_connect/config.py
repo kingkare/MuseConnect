@@ -48,6 +48,19 @@ class Settings(BaseSettings):
     api_tools_enabled: bool = Field(default=True, alias="API_TOOLS_ENABLED")
     api_max_prompt_chars: int = Field(default=200000, alias="API_MAX_PROMPT_CHARS", ge=4000, le=2000000)
     api_side_idle_hours: int = Field(default=72, alias="API_SIDE_IDLE_HOURS", ge=0, le=8760)
+    api_files_enabled: bool = Field(default=True, alias="API_FILES_ENABLED")
+    api_file_max_bytes: int = Field(default=2097152, alias="API_FILE_MAX_BYTES", ge=1024, le=33554432)
+    api_file_total_bytes: int = Field(
+        default=20971520, alias="API_FILE_TOTAL_BYTES", ge=1024, le=536870912
+    )
+    api_file_ttl_hours: int = Field(default=24, alias="API_FILE_TTL_HOURS", ge=1, le=720)
+    api_conversations_enabled: bool = Field(default=True, alias="API_CONVERSATIONS_ENABLED")
+    api_lock_timeout_sec: int = Field(default=120, alias="API_LOCK_TIMEOUT_SEC", ge=1, le=900)
+    api_tool_validation: bool = Field(default=True, alias="API_TOOL_VALIDATION")
+    api_tool_repair_retries: int = Field(default=1, alias="API_TOOL_REPAIR_RETRIES", ge=0, le=3)
+    api_rate_limit_per_min: int = Field(default=0, alias="API_RATE_LIMIT_PER_MIN", ge=0, le=6000)
+    api_max_concurrency: int = Field(default=8, alias="API_MAX_CONCURRENCY", ge=1, le=64)
+    api_retry_max: int = Field(default=2, alias="API_RETRY_MAX", ge=0, le=5)
 
     # Proxy settings
     proxy_enabled: bool | None = Field(default=None, alias="PROXY_ENABLED")

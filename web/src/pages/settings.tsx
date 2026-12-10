@@ -15,7 +15,7 @@ import { channelState, imChannels, imPlatforms, isImChannel } from "@/lib/channe
 import type { ChannelStatus, ImChannel, SettingsUpdateResponse, SettingsView, TtsProvider } from "@/lib/contracts";
 import { fileSize } from "@/lib/presentation";
 import {
-  accessFields, isSettingFieldVisible, isSettingsSection, readSection, settingsFields, settingsPatch, settingsSectionLabel,
+  accessFields, apiSettingsFields, isSettingFieldVisible, isSettingsSection, readSection, settingsFields, settingsPatch, settingsSectionLabel,
   ttsFieldsFor, ttsPreviewVoice, ttsProviderLabels,
   type SettingField, type SettingIssue, type SettingValue, type SettingsEdits, type SettingsSection,
 } from "@/lib/settings-fields";
@@ -30,7 +30,11 @@ const tabs = [
 const fieldClasses = { label: "settings-field-label", field: "settings-input-surface", input: "settings-input-text" };
 const tabLabels = { scrollLeft: "向左浏览设置分类", scrollRight: "向右浏览设置分类" };
 const sttFields = settingsFields.voice.filter(({ key }) => key.startsWith("stt_"));
-const [apiEnabledField, apiKeyField, ...apiBehaviorFields] = settingsFields.api;
+const apiGroups = [
+  { id: "files", title: "文件上传", fields: apiSettingsFields.files },
+  { id: "tools", title: "工具调用", fields: apiSettingsFields.tools },
+  { id: "sessions", title: "会话与稳定性", fields: apiSettingsFields.sessions },
+] as const;
 const defaultTtsTestText = "你好，这是 MuseConnect 语音合成测试。";
 const enabledField = { key: "enabled", label: "启用此平台", kind: "switch" } as const;
 type Tab = typeof tabs[number]["id"];
@@ -103,7 +107,14 @@ function Field({ section, field, editor, secretAction }: {
     return <SecretField id={id} field={field} configured={saved[`has_${field.key}`] === true}
       edit={edit} mask={view.secret_mask} busy={busy} onChange={set} error={error} action={secretAction} />;
   }
-  const describedBy = [field.hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined;
+  let hint = field.hint;
+  if (field.kind === "number" && field.unit === "bytes") {
+    const bytes = Number(value);
+    if (Number.isInteger(bytes) && bytes >= field.min && bytes <= field.max) {
+      hint = [fileSize(bytes), hint].filter(Boolean).join(" · ");
+    }
+  }
+  const describedBy = [hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined;
   if (field.kind === "switch") {
     const toggle = <Button id={id} name={field.key} variant="ghost" role="switch" aria-checked={value === true}
       aria-invalid={!!error || undefined} aria-describedby={describedBy}
@@ -113,7 +124,7 @@ function Field({ section, field, editor, secretAction }: {
     if (!describedBy) return toggle;
     return <div className="settings-field">
       {toggle}
-      {field.hint && <p className="settings-field-hint" id={`${id}-help`}>{field.hint}</p>}
+      {hint && <p className="settings-field-hint" id={`${id}-help`}>{hint}</p>}
       {error && <span className="field-error" id={`${id}-error`} role="alert">{error}</span>}
     </div>;
   }
@@ -144,7 +155,7 @@ function Field({ section, field, editor, secretAction }: {
       {...(field.kind === "number"
         ? { type: "number", min: field.min, max: field.max, step: field.integer ? 1 : "any", inputMode: field.integer ? "numeric" as const : "decimal" as const }
         : { placeholder: field.kind === "text" ? field.placeholder : undefined })} />}
-    {field.hint && <p className="settings-field-hint" id={`${id}-help`}>{field.hint}</p>}
+    {hint && <p className="settings-field-hint" id={`${id}-help`}>{hint}</p>}
     {presets && <div className="settings-presets" role="group" aria-label={`${field.label}预设`}>
       {presets.map((preset) => <Button key={preset} variant="outline" size="sm" className="settings-preset"
         aria-pressed={value === preset} disabled={busy} onClick={() => set(preset)}>{preset}</Button>)}
@@ -182,14 +193,14 @@ function ApiSettingsPanel({ editor, notify }: { editor: Editor; notify: Notify }
   function generate() {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const key = "sk-muse-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-    editor.change("api", apiKeyField, key);
+    editor.change("api", apiSettingsFields.keys, key);
     setShowGenerated(true);
   }
 
   return <SettingsPanel id="settings-api-title" title="API 兼容（2API）" icon={Plug}
-    action={<Field section="api" field={apiEnabledField} editor={editor} />}>
+    action={<Field section="api" field={apiSettingsFields.enabled} editor={editor} />}>
     <div className="settings-fields">
-      <Field section="api" field={apiKeyField} editor={keyEditor}
+      <Field section="api" field={apiSettingsFields.keys} editor={keyEditor}
         secretAction={<Button variant="outline" size="sm" className="action-button" disabled={editor.busy} onClick={generate}>
           <KeyRound size={15} aria-hidden="true" />生成密钥
         </Button>} />
@@ -203,8 +214,13 @@ function ApiSettingsPanel({ editor, notify }: { editor: Editor; notify: Notify }
           <Copy size={14} aria-hidden="true" />复制
         </Button>
       </div>}
-      {apiBehaviorFields.map((field) => <Field key={field.key} section="api" field={field} editor={editor} />)}
+      {apiSettingsFields.basics.map((field) => <Field key={field.key} section="api" field={field} editor={editor} />)}
     </div>
+    {apiGroups.map(({ id, title, fields }) => <section key={id} className="settings-api-group"
+      data-group={id} aria-labelledby={`settings-api-${id}-title`}>
+      <h3 id={`settings-api-${id}-title`}>{title}</h3>
+      <Fields section="api" editor={editor} fields={fields} />
+    </section>)}
   </SettingsPanel>;
 }
 

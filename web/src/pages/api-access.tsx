@@ -1,6 +1,6 @@
 import { useRef, useState, type ReactElement } from "react";
 import {
-  AlertCircle, Braces, Copy, KeyRound, Layers3, LoaderCircle, Plug, RefreshCw,
+  AlertCircle, Braces, Copy, Files, KeyRound, Layers3, LoaderCircle, Plug, RefreshCw,
   SquareTerminal, Trash2, Waypoints,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
@@ -10,23 +10,28 @@ import { Button, ButtonLink } from "@/components/motion/button/base";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { useResource } from "@/hooks/use-resource";
 import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
-import type { CompatSession, CompatStatus } from "@/lib/contracts";
-import { stampLabel } from "@/lib/presentation";
+import type { CompatSession, CompatStatus, SettingsView } from "@/lib/contracts";
+import { fileSize, stampLabel } from "@/lib/presentation";
 import { compatModeLabels } from "@/lib/settings-fields";
 
-const clients = [
+const examples = [
   { id: "claude", label: "Claude Code" },
   { id: "openai", label: "OpenAI 兼容" },
   { id: "curl", label: "curl" },
+  { id: "files", label: "文件上传" },
+  { id: "multipart", label: "Multipart" },
+  { id: "conversation", label: "会话复用" },
+  { id: "tools", label: "工具调用" },
 ] as const;
 const tabLabels = { scrollLeft: "向左浏览接入示例", scrollRight: "向右浏览接入示例" };
 const protocolLabels = { openai: "OpenAI", anthropic: "Anthropic", responses: "Responses" };
 const keyPlaceholder = "YOUR_API_KEY";
-type Client = typeof clients[number]["id"];
+type Example = typeof examples[number]["id"];
+type FeatureSettings = Pick<SettingsView["api"], "files_enabled" | "conversations_enabled">;
 type SessionAction = { kind: "delete"; key: string } | { kind: "cleanup"; all: boolean };
 
 function ApiStatus({ status }: { status: CompatStatus }) {
-  const { stats } = status;
+  const { stats, files } = status;
   return <section className="info-snapshot api-snapshot" aria-label="API 运行状态">
     <dl className="panel info-kpi-grid">
       <div className="info-kpi">
@@ -55,7 +60,12 @@ function ApiStatus({ status }: { status: CompatStatus }) {
         <dd>
           <span className="info-kpi-value">{stats.requests_total}</span>
           <p className="info-kpi-detail info-counts"><span>进行中 {stats.active_requests}</span><span>错误 {stats.errors_total}</span></p>
+          <p className="info-kpi-detail info-counts"><span>限流 {stats.rate_limited_total}</span><span>重试 {stats.retried_total}</span></p>
         </dd>
+      </div>
+      <div className="info-kpi api-file-kpi">
+        <dt><Files size={16} aria-hidden="true" />上传文件</dt>
+        <dd><span className="info-kpi-value">{files.count}</span><span className="info-kpi-detail">{fileSize(files.bytes)}</span></dd>
       </div>
     </dl>
   </section>;
@@ -68,9 +78,16 @@ function ConfigCopy({ label, value, notify }: { label: string; value: string; no
   </Button>;
 }
 
-function ApiConfig({ notify }: { notify: Notify }) {
+function ApiConfig({ features, notify }: { features?: FeatureSettings; notify: Notify }) {
   const origin = window.location.origin;
   const openai = `${origin}/v1`;
+  const chat = `${openai}/chat/completions`;
+  const filesNote = features?.files_enabled === false ? "文件上传已停用。可在「API 兼容」中开启。" : undefined;
+  const disabledNotes: Partial<Record<Example, string>> = {
+    files: filesNote,
+    multipart: filesNote,
+    conversation: features?.conversations_enabled === false ? "conversation_id 已停用。可在「API 兼容」中开启。" : undefined,
+  };
   const snippets = {
     claude: [
       { label: "Bash / Zsh", value: `export ANTHROPIC_BASE_URL="${origin}"
@@ -95,7 +112,7 @@ response = client.chat.completions.create(
 print(response.choices[0].message.content)` },
     ],
     curl: [
-      { label: "Chat Completions", value: `curl "${openai}/chat/completions" \\
+      { label: "Chat Completions", value: `curl "${chat}" \\
   -H 'Authorization: Bearer ${keyPlaceholder}' \\
   -H 'Content-Type: application/json' \\
   -d '{
@@ -112,14 +129,80 @@ print(response.choices[0].message.content)` },
     "messages": [{"role": "user", "content": "你好"}]
   }'` },
     ],
-  } satisfies Record<Client, { label: string; value: string }[]>;
+    files: [
+      { label: "上传文件 · 取得 id", value: `curl "${openai}/files" \\
+  -H 'Authorization: Bearer ${keyPlaceholder}' \\
+  -F file=@prompt.md -F purpose=user_data` },
+      { label: "在消息中引用", value: `# 将 file-xxxx 替换为上传返回的 id
+curl "${chat}" \\
+  -H 'Authorization: Bearer ${keyPlaceholder}' \\
+  -H 'Content-Type: application/json' \\
+  -d '{
+    "model": "muse-side",
+    "messages": [{"role": "user", "content": [
+      {"type": "text", "text": "请总结这个文件。"},
+      {"type":"file","file":{"file_id":"file-xxxx"}}
+    ]}]
+  }'` },
+      { label: "或使用 muse_files 扩展", value: `# 将 file-xxxx 替换为上传返回的 id
+curl "${chat}" \\
+  -H 'Authorization: Bearer ${keyPlaceholder}' \\
+  -H 'Content-Type: application/json' \\
+  -d '{
+    "model": "muse-side",
+    "messages": [{"role": "user", "content": "请总结这个文件。"}],
+    "muse_files": {"context": ["file-xxxx"]}
+  }'` },
+    ],
+    multipart: [
+      { label: "Chat Completions · multipart/form-data", value: `# tools.json 保存工具定义数组，格式见「工具调用」示例。
+curl "${chat}" \\
+  -H 'Authorization: Bearer ${keyPlaceholder}' \\
+  -F 'request={"model":"muse-side"}' \\
+  -F 'system_prompt=@system.md' \\
+  -F 'user_prompt=@prompt.md' \\
+  -F 'context=@context.md' \\
+  -F 'tools=@tools.json;type=application/json'` },
+    ],
+    conversation: [
+      { label: "用 conversation_id 继续对话", value: `# 下一轮沿用响应体的 conversation_id（也见响应头 X-Muse-Conversation）。
+curl -i "${chat}" \\
+  -H 'Authorization: Bearer ${keyPlaceholder}' \\
+  -H 'Content-Type: application/json' \\
+  -d '{
+    "model": "muse-side",
+    "conversation_id": "demo-42",
+    "messages": [{"role": "user", "content": "记住：项目代号是青鸟。"}]
+  }'` },
+    ],
+    tools: [
+      { label: "指定工具 · 关闭并行调用", value: `curl "${chat}" \\
+  -H 'Authorization: Bearer ${keyPlaceholder}' \\
+  -H 'Content-Type: application/json' \\
+  -d '{
+    "model": "muse-side",
+    "messages": [{"role": "user", "content": "东京的天气如何？"}],
+    "tools": [{"type": "function", "function": {
+      "name": "get_weather",
+      "description": "查询城市天气",
+      "parameters": {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"]
+      }
+    }}],
+    "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+    "parallel_tool_calls": false
+  }'` },
+    ],
+  } satisfies Record<Example, { label: string; value: string }[]>;
 
   return <section className="panel api-panel api-config" aria-labelledby="api-config-title">
-    <Tabs<Client> defaultValue="claude" variant="segment" labels={tabLabels}>
+    <Tabs<Example> defaultValue="claude" variant="segment" labels={tabLabels}>
       <header className="api-section-head">
         <div className="section-heading"><SquareTerminal size={19} aria-hidden="true" /><h2 id="api-config-title">接入配置</h2></div>
-        <TabsList className="api-tab-track" wrapperClassName="api-tab-rail" aria-label="客户端示例">
-          {clients.map(({ id, label }) => <TabsTrigger key={id} value={id} className="api-tab">{label}</TabsTrigger>)}
+        <TabsList className="api-tab-track" wrapperClassName="api-tab-rail" aria-label="接入示例">
+          {examples.map(({ id, label }) => <TabsTrigger key={id} value={id} className="api-tab">{label}</TabsTrigger>)}
         </TabsList>
       </header>
       <div className="api-url-grid">
@@ -130,8 +213,9 @@ print(response.choices[0].message.content)` },
           </div>
         ))}
       </div>
-      <p className="api-supporting">将 <code>{keyPlaceholder}</code> 替换为 API 密钥或 <code>ADMIN_TOKEN</code>。</p>
-      {clients.map(({ id }) => <TabsContent key={id} value={id} className="api-snippet-pane">
+      <p className="api-supporting">将 <code>{keyPlaceholder}</code> 替换为 API 密钥；未配置 API 密钥时可使用 <code>ADMIN_TOKEN</code>。</p>
+      {examples.map(({ id }) => <TabsContent key={id} value={id} className="api-snippet-pane">
+        {disabledNotes[id] && <p className="api-supporting api-snippet-note">{disabledNotes[id]}</p>}
         <div className="api-snippet-grid" data-pair={snippets[id].length > 1}>
           {snippets[id].map(({ label, value }) => <div className="api-preview" key={label}>
             <div className="api-preview-bar"><span>{label}</span><ConfigCopy label={`${label} 示例`} value={value} notify={notify} /></div>
@@ -179,7 +263,7 @@ function ConfirmRemoval({ trigger, name, onConfirm }: { trigger: ReactElement; n
         <AlertDialog.Title>{name ? "删除 API 会话？" : "清理全部 API 会话？"}</AlertDialog.Title>
         <AlertDialog.Description>{name
           ? `将删除「${name}」的 API 会话，正在使用此会话的客户端可能中断。`
-          : "将清理所有 API 会话，正在使用的客户端可能中断。"}</AlertDialog.Description>
+          : "将清理 API 会话及到期的上传文件，正在使用的客户端可能中断。"}</AlertDialog.Description>
         <div className="acp-dialog-actions">
           <AlertDialog.Cancel asChild><Button variant="outline" className="action-button">取消</Button></AlertDialog.Cancel>
           <AlertDialog.Action asChild>
@@ -194,40 +278,51 @@ function ConfirmRemoval({ trigger, name, onConfirm }: { trigger: ReactElement; n
   </AlertDialog.Root>;
 }
 
+function SessionIdCopy({ id, label, name, notify }: { id: string; label: "会话 ID" | "conversation_id"; name: string; notify: Notify }) {
+  const technical = label === "conversation_id";
+  const suffix = technical ? ` ${label}` : label;
+  return <Button variant="ghost" size="sm" className="api-session-id" title={id} aria-label={`复制「${name}」的${suffix}`}
+    onClick={() => void copyText(id, `已复制${suffix}`, notify)}>
+    <span className={technical ? "technical" : undefined}>{label}</span>
+    <code>{id}</code><Copy size={13} aria-hidden="true" />
+  </Button>;
+}
+
 function ApiSessions({ sessions, busy, operation, notify, onRun }: {
-  sessions: CompatSession[]; busy: boolean; operation?: SessionAction; notify: Notify; onRun: (action: SessionAction) => void;
+  sessions: CompatSession[]; busy: boolean; operation?: SessionAction; notify: Notify;
+  onRun: (action: SessionAction) => void;
 }) {
   const cleaningIdle = operation?.kind === "cleanup" && !operation.all;
   const cleaningAll = operation?.kind === "cleanup" && operation.all;
-  const cleanupDisabled = busy || !sessions.length;
   const CleanupIcon = cleaningAll ? LoaderCircle : Trash2;
   return <section className="panel api-panel api-sessions" aria-labelledby="api-sessions-title">
     <header className="api-section-head">
       <div className="section-heading"><Layers3 size={19} aria-hidden="true" /><h2 id="api-sessions-title" tabIndex={-1}>API 旁支对话</h2></div>
       <div className="page-actions">
-        <Button variant="outline" size="sm" className="action-button" disabled={cleanupDisabled} aria-busy={cleaningIdle}
+        <Button variant="outline" size="sm" className="action-button" disabled={busy} aria-busy={cleaningIdle}
           onClick={() => onRun({ kind: "cleanup", all: false })}>
           {cleaningIdle && <LoaderCircle size={15} className="motion-safe:animate-spin" aria-hidden="true" />}清理空闲
         </Button>
         <ConfirmRemoval onConfirm={() => onRun({ kind: "cleanup", all: true })}
-          trigger={<Button variant="outline" size="sm" className="action-button" disabled={cleanupDisabled} aria-busy={cleaningAll}>
+          trigger={<Button variant="outline" size="sm" className="action-button" disabled={busy || !sessions.length} aria-busy={cleaningAll}>
             <CleanupIcon size={15} className={cleaningAll ? "motion-safe:animate-spin" : ""} aria-hidden="true" />清理全部
           </Button>} />
       </div>
     </header>
     {sessions.length ? <ul className="api-session-list">
       {sessions.map((session) => {
-        const { conversation_key: key, session_id: id, title, mode, protocol, model, client, turns, last_used_at: used } = session;
+        const { conversation_key: key, conversation_id: conversationId, session_id: id,
+          title, mode, protocol, model, client, turns, last_used_at: used } = session;
         const name = title || "未命名对话";
         const removing = operation?.kind === "delete" && operation.key === key;
         return <li className="api-session-row" key={key}>
           <div className="api-session-name">
             <h3>{name}</h3>
             <div className="api-session-key"><span>会话键</span><code title={key}>{key}</code></div>
-            {id && <Button variant="ghost" size="sm" className="api-session-id" title={id} aria-label={`复制「${name}」的会话 ID`}
-              onClick={() => void copyText(id, "已复制会话 ID", notify)}>
-              <span>会话 ID</span><code>{id}</code><Copy size={13} aria-hidden="true" />
-            </Button>}
+            {(id || conversationId) && <div className="api-session-ids">
+              {id && <SessionIdCopy id={id} label="会话 ID" name={name} notify={notify} />}
+              {conversationId && <SessionIdCopy id={conversationId} label="conversation_id" name={name} notify={notify} />}
+            </div>}
           </div>
           <dl className="api-session-meta">
             <div><dt>模式</dt><dd>{compatModeLabels[mode]}</dd></div>
@@ -252,6 +347,7 @@ function ApiSessions({ sessions, busy, operation, notify, onRun }: {
 
 export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: Notify; go: (page: "settings") => void }) {
   const { data, error, loading, refresh, update } = useResource(api.compatStatus);
+  const { data: settings, refresh: refreshSettings } = useResource(api.getSettings);
   const [operation, setOperation] = useState<SessionAction>();
   const busy = loading || !!operation;
   const manageDisabled = busy || !!error;
@@ -268,8 +364,7 @@ export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: No
       } else {
         const result = await api.cleanupCompat(action.all);
         if (!result.ok) throw new ApiError(0, "服务未确认清理，请重试。");
-        notify({ title: result.removed ? `已清理 ${result.removed} 个 API 会话`
-          : action.all ? "暂无可清理会话" : "暂无空闲会话", status: "success" });
+        notify({ title: "API 清理完成", description: `已清理 ${result.removed} 个会话、${result.files_removed} 个文件`, status: "success" });
       }
       await refresh();
     } catch (failure) {
@@ -284,7 +379,8 @@ export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: No
     <header className="page-heading api-access-heading">
       <div><h1>API 接入</h1><p>通过 OpenAI 或 Anthropic 兼容接口，将 Muse 接入 Claude Code 等客户端。</p></div>
       <div className="page-actions">
-        <Button variant="outline" size="sm" className="action-button" disabled={busy} aria-busy={loading} onClick={() => void refresh()}>
+        <Button variant="outline" size="sm" className="action-button" disabled={busy} aria-busy={loading}
+          onClick={() => { void refresh(); void refreshSettings(); }}>
           <RefreshCw size={15} className={loading ? "motion-safe:animate-spin" : ""} aria-hidden="true" />刷新状态
         </Button>
       </div>
@@ -302,7 +398,7 @@ export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: No
           go("settings");
         }}>前往设置</ButtonLink>
       </div>}
-      <ApiConfig notify={notify} />
+      <ApiConfig features={settings?.api} notify={notify} />
       {data && <>
         <ApiModels models={data.models} />
         <ApiSessions sessions={data.sessions} busy={manageDisabled} operation={operation} notify={notify}

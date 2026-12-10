@@ -100,6 +100,16 @@ class Harness:
     def save_ledger(self, value: dict[str, Any]) -> None:
         self.client.portal.call(self.context.store.set_kv, SESSION_INDEX_KEY, json.dumps(value))
 
+    def entry_key(self, response: httpx.Response) -> str:
+        identifier = response.headers["x-muse-conversation"]
+        for key, record in self.ledger().items():
+            if (
+                record["conversation_id"] == identifier
+                and (record["session_id"] or "") == response.headers["x-muse-session-id"]
+            ):
+                return key
+        return identifier
+
     def muse_ids(self) -> set[str | None]:
         return {
             session.session_id
@@ -144,11 +154,12 @@ def test_auth_missing_or_wrong_has_protocol_error(runtime: Harness, path: str) -
     payload = response.json()
     error = payload["error"]
     assert error["type"] == "authentication_error"
+    assert error["muse_action"] == "manual"
     if path.startswith(_MESSAGES):
         assert payload["type"] == "error"
-        assert set(error) == {"type", "message"}
+        assert set(error) == {"type", "message", "muse_action"}
     else:
-        assert set(error) == {"type", "message", "code"}
+        assert set(error) == {"type", "message", "code", "muse_action"}
     assert not runtime.sent
 
 
@@ -220,7 +231,8 @@ def test_nonstream_reply_and_headers(
         assert body["usage"]["output_tokens_details"] == {"reasoning_tokens": 0}
     assert response.headers["x-muse-mode"] == "side"
     assert response.headers["x-muse-session-id"] in runtime.muse_ids() - {None, "mock-research"}
-    assert re.fullmatch(r"[0-9a-f]{32}", response.headers["x-muse-conversation"])
+    assert re.fullmatch(r"conv_[0-9a-f]{32}", response.headers["x-muse-conversation"])
+    assert body["conversation_id"] == response.headers["x-muse-conversation"]
 
 
 @pytest.mark.parametrize(
@@ -251,10 +263,12 @@ def test_stream_deltas_and_native_tool_events(
         assert all(chunk["usage"] is None for chunk in chunks[:-1])
         assert chunks[-1]["choices"] == [] and chunks[-1]["usage"]["total_tokens"] > 0
         assert chunks[-2]["choices"][0]["finish_reason"] == "tool_calls"
-        call = chunks[-3]["choices"][0]["delta"]["tool_calls"][0]
+        call = chunks[-4]["choices"][0]["delta"]["tool_calls"][0]
         assert call["index"] == 0 and call["id"].startswith("call_")
-        assert json.loads(call["function"]["arguments"]) == {"city": "东京"}
-        deltas = [chunk["choices"][0]["delta"]["content"] for chunk in chunks[1:-3]]
+        assert call["function"] == {"name": "weather", "arguments": ""}
+        arguments = chunks[-3]["choices"][0]["delta"]["tool_calls"][0]
+        assert arguments["index"] == 0 and json.loads(arguments["function"]["arguments"]) == {"city": "东京"}
+        deltas = [chunk["choices"][0]["delta"]["content"] for chunk in chunks[1:-4]]
     elif path == _MESSAGES:
         assert [name for name, _ in events] == [
             "message_start",
@@ -344,8 +358,9 @@ def test_side_turns_reuse_only_matching_prefix_then_replay_edited_history(runtim
     one = runtime.client.post(_CHAT, json=_body(messages=[system, first]))
     two = runtime.client.post(_CHAT, json=_body(messages=[system, first, assistant, next_user]))
     assert one.status_code == two.status_code == 200
-    key = one.headers["x-muse-conversation"]
-    assert two.headers["x-muse-conversation"] == key
+    logical_id = one.headers["x-muse-conversation"]
+    key = runtime.entry_key(one)
+    assert two.headers["x-muse-conversation"] == logical_id
     sid = one.headers["x-muse-session-id"]
     assert two.headers["x-muse-session-id"] == sid
     assert runtime.sent[0][0] == "developer:\n系统约定\n\nuser:\n原问题"
@@ -353,7 +368,7 @@ def test_side_turns_reuse_only_matching_prefix_then_replay_edited_history(runtim
     assert runtime.ledger()[key]["synced"] == 4
     edited = [_message("改写的追问"), assistant, _message("新问题")]
     three = runtime.client.post(_CHAT, json=_body(messages=[system, first, assistant, *edited]))
-    assert three.status_code == 200 and three.headers["x-muse-conversation"] == key
+    assert three.status_code == 200 and three.headers["x-muse-conversation"] == logical_id
     assert three.headers["x-muse-session-id"] != sid and sid not in runtime.muse_ids()
     assert runtime.sent[2][0].startswith("developer:\n系统约定\n\nuser:\n原问题")
     assert "assistant:\n" in runtime.sent[2][0] and runtime.sent[2][0].endswith("user:\n新问题")
@@ -370,9 +385,10 @@ def test_side_extension_with_different_assistant_keeps_that_message(runtime: Har
     assert runtime.sent[-1][0] == "assistant:\n补写的回复\n\nuser:\n追问"
 
 
-def test_explicit_conversation_ignores_system_in_key_but_rebuilds_on_change(
+def test_legacy_header_ignores_system_in_key_but_rebuilds_when_logical_ids_disabled(
     runtime: Harness,
 ) -> None:
+    assert runtime.client.put("/api/settings", json={"api": {"conversations_enabled": False}}).is_success
     headers = {"X-Muse-Conversation": "job-42"}
     initial = [_message("开始"), _message("前文", "assistant")]
     one = runtime.client.post(
@@ -421,7 +437,7 @@ def test_pins_existing_side_only_and_cleanup_preserves_it(runtime: Harness) -> N
     assert (
         client.post(_CHAT, headers={"X-Muse-Session": "missing"}, json=_body()).status_code == 400
     )
-    assert client.post(_CLEANUP, json={"all": True}).json() == {"ok": True, "removed": 1}
+    assert client.post(_CLEANUP, json={"all": True}).json() == {"ok": True, "removed": 1, "files_removed": 0}
     assert runtime.muse_ids() == {None, "mock-research"}
 
 
@@ -548,6 +564,7 @@ def test_tool_call_round_trip_sends_tool_result_without_repeating_history(
 def test_unknown_invalid_or_disallowed_tools_remain_text_and_policy_refreshes(
     runtime: Harness,
 ) -> None:
+    assert runtime.client.put("/api/settings", json={"api": {"tool_validation": False}}).is_success
     unknown = '<muse_tool name="unknown">{"a":1}</muse_tool>'
     invalid = '<muse_tool name="weather">[invalid]</muse_tool>'
     visible = f"前{unknown}中{invalid}后"
@@ -560,6 +577,7 @@ def test_unknown_invalid_or_disallowed_tools_remain_text_and_policy_refreshes(
     two = runtime.client.post(
         _CHAT, json=_body(tools=_TOOLS, messages=[_message("首条请求"), message, _message("继续")])
     )
+    assert two.headers["x-muse-tools"] == "disabled"
     assert one.headers["x-muse-session-id"] == two.headers["x-muse-session-id"]
     assert "本轮没有可用" in runtime.sent[-1][0]
     assert "JSON Schema:" not in runtime.sent[-1][0] and "首条请求" not in runtime.sent[-1][0]
@@ -653,7 +671,8 @@ def test_admin_status_delete_and_no_secrets_or_transcripts_in_metadata(runtime: 
     one = client.post(
         _CHAT, json=_body(messages=[_message(prompt)]), headers={"X-Muse-Conversation": "custom-42"}
     )
-    key, sid = one.headers["x-muse-conversation"], one.headers["x-muse-session-id"]
+    logical_id = one.headers["x-muse-conversation"]
+    key, sid = runtime.entry_key(one), one.headers["x-muse-session-id"]
     bad = client.post(_CHAT, json=_body(), headers={"Authorization": "Bearer invalid"})
     assert bad.status_code == 401
     status = client.get(_STATUS).json()
@@ -667,9 +686,14 @@ def test_admin_status_delete_and_no_secrets_or_transcripts_in_metadata(runtime: 
         "endpoints",
         "sessions",
         "stats",
+        "files",
     }
     assert status["keys_configured"] and status["admin_token_configured"]
-    assert status["stats"] == {"requests_total": 2, "active_requests": 0, "errors_total": 1}
+    assert status["stats"] == {
+        "requests_total": 2, "active_requests": 0, "errors_total": 1,
+        "rate_limited_total": 0, "retried_total": 0,
+    }
+    assert status["files"] == {"count": 0, "bytes": 0}
     assert {model["mode"] for model in status["models"]} == {"default", "side", "main", "ephemeral"}
     (session,) = status["sessions"]
     assert session.keys() == {
@@ -683,8 +707,10 @@ def test_admin_status_delete_and_no_secrets_or_transcripts_in_metadata(runtime: 
         "turns",
         "created_at",
         "last_used_at",
+        "conversation_id",
     }
     assert (session["conversation_key"], session["session_id"], session["turns"]) == (key, sid, 1)
+    assert session["conversation_id"] == logical_id == "custom-42"
     assert session["client"] == "TestSDK" and session["title"] == f"[API] TestSDK {key[:6]}"
     assert session["created_at"].endswith("Z") and session["last_used_at"].endswith("Z")
     activities = [
@@ -701,8 +727,9 @@ def test_admin_status_delete_and_no_secrets_or_transcripts_in_metadata(runtime: 
     contents = repr((status, runtime.ledger(), activities, bad.json()))
     assert all(
         value not in contents
-        for value in (prompt, "custom-42", _ADMIN, _KEY, _ANSWER, "Bearer invalid")
+        for value in (prompt, _ADMIN, _KEY, _ANSWER, "Bearer invalid")
     )
+    assert logical_id not in repr(activities)
     assert client.get(_STATUS, headers={"Authorization": f"Bearer {_KEY}"}).status_code == 401
     path = f"/api/compat/sessions/{key}"
     assert client.delete(path).json() == {"ok": True, "removed": True, "conversation_key": key}
@@ -719,7 +746,7 @@ def test_cleanup_uses_idle_cutoff_and_recovers_hidden_ephemeral_orphan(runtime: 
     client = runtime.client
     one = client.post(_CHAT, json=_body())
     two = client.post(_CHAT, json=_body(model="muse-main"))
-    one_key = one.headers["x-muse-conversation"]
+    one_key = runtime.entry_key(one)
     rows = runtime.ledger()
     session = client.portal.call(runtime.context.muse.create_session, "orphan")
     rows["ephemeral:orphan"] = rows[one_key] | {
@@ -732,11 +759,11 @@ def test_cleanup_uses_idle_cutoff_and_recovers_hidden_ephemeral_orphan(runtime: 
     assert session.session_id not in {
         item["session_id"] for item in client.get(_STATUS).json()["sessions"]
     }
-    assert client.post(_CLEANUP, json={"all": False}).json() == {"ok": True, "removed": 2}
+    assert client.post(_CLEANUP, json={"all": False}).json() == {"ok": True, "removed": 2, "files_removed": 0}
     assert {item["conversation_key"] for item in client.get(_STATUS).json()["sessions"]} == {
-        two.headers["x-muse-conversation"],
+        runtime.entry_key(two),
     }
-    assert client.post(_CLEANUP, json={"all": True}).json() == {"ok": True, "removed": 1}
+    assert client.post(_CLEANUP, json={"all": True}).json() == {"ok": True, "removed": 1, "files_removed": 0}
     assert runtime.muse_ids() == {None, "mock-research"}
 
 
@@ -744,7 +771,7 @@ def test_failed_delete_keeps_ownership_for_retry(
     runtime: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     response = runtime.client.post(_CHAT, json=_body())
-    key = response.headers["x-muse-conversation"]
+    key = runtime.entry_key(response)
 
     async def failed_delete(_sid: str) -> bool:
         raise MuseGatewayError("private upstream detail")
@@ -786,8 +813,8 @@ def test_auto_cleanup_is_throttled_and_only_removes_owned_idle_chats(
     client.portal.call(wait_for_cleanup)
     assert one.headers["x-muse-session-id"] not in runtime.muse_ids()
     assert set(runtime.ledger()) == {
-        two.headers["x-muse-conversation"],
-        three.headers["x-muse-conversation"],
+        runtime.entry_key(two),
+        runtime.entry_key(three),
     }
 
 
@@ -892,6 +919,17 @@ def test_api_settings_hot_reload_disable_rekey_reset_and_validate(runtime: Harne
         "tools_enabled": True,
         "max_prompt_chars": 200000,
         "side_idle_hours": 72,
+        "files_enabled": True,
+        "file_max_bytes": 2097152,
+        "file_total_bytes": 20971520,
+        "file_ttl_hours": 24,
+        "conversations_enabled": True,
+        "lock_timeout_sec": 120,
+        "tool_validation": True,
+        "tool_repair_retries": 1,
+        "rate_limit_per_min": 0,
+        "max_concurrency": 8,
+        "retry_max": 2,
     }
     off = client.put("/api/settings", json={"api": {"enabled": False, "keys": ""}})
     assert off.json()["settings"]["api"] == before | {
@@ -942,3 +980,33 @@ def test_api_settings_hot_reload_disable_rekey_reset_and_validate(runtime: Harne
 def test_env_api_limits_are_validated(name: str, value: str | int) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, **{name: value})
+
+
+@pytest.mark.parametrize(
+    ("key", "low", "high"),
+    [
+        ("file_max_bytes", 1024, 33554432),
+        ("file_total_bytes", 1024, 536870912),
+        ("file_ttl_hours", 1, 720),
+        ("lock_timeout_sec", 1, 900),
+        ("tool_repair_retries", 0, 3),
+        ("rate_limit_per_min", 0, 6000),
+        ("max_concurrency", 1, 64),
+        ("retry_max", 0, 5),
+    ],
+)
+def test_v2_setting_ranges_match_env_and_runtime(
+    runtime: Harness, key: str, low: int, high: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = f"API_{key.upper()}"
+    for value in (low, high, low - 1, high + 1):
+        monkeypatch.setenv(name, str(value))
+        client = runtime.client
+        patch = client.put("/api/settings", json={"api": {key: value}})
+        if low <= value <= high:
+            assert getattr(Settings(_env_file=None), f"api_{key}") == value
+            assert patch.json()["settings"]["api"][key] == value
+        else:
+            with pytest.raises(ValidationError):
+                Settings(_env_file=None)
+            assert patch.status_code == 400
