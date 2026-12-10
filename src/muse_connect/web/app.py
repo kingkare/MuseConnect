@@ -29,6 +29,8 @@ from muse_connect import __version__
 from muse_connect.acp.context import THREAD_IDLE_AGE, AcpThreadRegistry, SessionMode
 from muse_connect.acp.transport import create_muse_thread, delete_muse_thread, send_muse_prompt
 from muse_connect.channels.base import ChannelRegistry
+from muse_connect.compat import routes as compat_routes
+from muse_connect.compat.engine import CompatEngine
 from muse_connect.config import Settings
 from muse_connect.core.router import MessageRouter
 from muse_connect.core.settings_manager import RuntimeSettingsManager
@@ -299,10 +301,11 @@ def create_app(
     context: AppContext,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
+    compat = CompatEngine(context.settings, context.store, context.muse, context.router)
     app = FastAPI(
         title="MuseConnect",
         version=__version__,
-        lifespan=lifespan,
+        lifespan=compat.lifespan(lifespan),
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -1043,11 +1046,16 @@ def create_app(
             return
         await handle_reverse_ws(websocket)
 
+    api.include_router(compat_routes.admin_router(compat))
     app.include_router(api)
+    app.include_router(compat_routes.public_router(compat, context.started_at))
 
     @app.get("/{path:path}", include_in_schema=False, response_model=None)
-    async def spa(path: str) -> FileResponse | HTMLResponse:
-        if path.partition("/")[0] in {"api", "onebot"}:
+    async def spa(path: str) -> FileResponse | HTMLResponse | JSONResponse:
+        prefix, _, rest = path.partition("/")
+        if prefix == "v1":
+            return compat_routes.missing_route(rest)
+        if prefix in {"api", "onebot"}:
             raise HTTPException(404, "接口不存在。")
         candidate = _path_inside(static_dir, path)
         if candidate.is_file():

@@ -44,6 +44,7 @@ _SECRETS = (
     ("dingtalk", "client_secret", "dingtalk_client_secret"),
     ("discord", "bot_token", "discord_bot_token"),
     ("voice", "stt_api_key", "stt_api_key"),
+    ("api", "keys", "api_keys"),
 )
 
 
@@ -159,6 +160,15 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "persist_sessions": True,
             "compact_threshold_chars": 240000,
             "warm_pool_size": 1,
+        },
+        "api": {
+            "enabled": True,
+            "keys": "",
+            "has_keys": False,
+            "default_mode": "side",
+            "tools_enabled": True,
+            "max_prompt_chars": 200000,
+            "side_idle_hours": 72,
         },
         "update": {"repo": "znc15/MuseConnect"},
     }

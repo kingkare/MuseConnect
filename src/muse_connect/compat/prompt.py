@@ -1,0 +1,271 @@
+"""Flatten API history and translate Muse's text tool protocol."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from muse_connect.acp.parser import StreamingToolParser
+from muse_connect.compat.schema import (
+    CompatCall,
+    CompatError,
+    CompatImage,
+    CompatMessage,
+    CompatRequest,
+    CompatResult,
+    CompatToolResult,
+    digest,
+    estimate_tokens,
+    json_text,
+)
+from muse_connect.models import Attachment, AttachmentKind
+
+_TRUNCATED = "[部分上下文已截断]"
+_TOOL_TRUNCATED = "\n[工具输出已截断]"
+_RESULT_LIMIT = 12_000
+_NO_TOOLS = "本轮没有可用的客户端工具；请直接用文本回复。"
+_TOOL_END = "</muse_tool>"
+_EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+
+
+@dataclass(frozen=True, slots=True)
+class ToolPolicy:
+    request: CompatRequest
+    enabled: bool
+
+    @property
+    def names(self) -> set[str]:
+        if not self.enabled or self.request.tool_choice.mode == "none":
+            return set()
+        choice = self.request.tool_choice.name
+        return {tool.name for tool in self.request.tools if not choice or tool.name == choice}
+
+    def preamble(self) -> str:
+        if not self.names:
+            return ""
+        lines = [
+            "客户端工具（以本轮清单为准）：调用工具时，使用以下格式并提供有效的 JSON 对象：",
+            '<muse_tool name="NAME">JSON_OBJECT</muse_tool>',
+            "工具调用须为纯文本，放在 Markdown 代码块之外。等待客户端返回实际结果，切勿编造工具输出。",
+        ]
+        if self.request.tool_choice.name:
+            lines.append(f"本轮必须调用 {self.request.tool_choice.name}。")
+        elif self.request.tool_choice.mode == "required":
+            lines.append("本轮必须调用至少一个工具。")
+        for tool in self.request.tools:
+            lines.append(
+                f"- {tool.name}: {tool.description}\n  JSON Schema: {json_text(tool.schema)}"
+            )
+        return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class PromptChunk:
+    text: str
+    attachments: tuple[Attachment, ...] = ()
+    essential: bool = False
+    preamble: bool = False
+
+    def shortened(self, limit: int) -> PromptChunk | None:
+        if self.attachments or self.preamble:
+            return None
+        label, newline, body = self.text.partition("\n")
+        room = limit - len(label) - len(newline)
+        if newline and room > 0:
+            return PromptChunk(label + newline + body[:room])
+        return None
+
+
+def _format_result(result: CompatToolResult, tool_names: dict[str, str]) -> str:
+    status = "ERROR" if result.is_error else "OK"
+    name = result.name or tool_names.get(result.call_id, "tool")
+    output = result.output or "（无输出）"
+    if len(output) > _RESULT_LIMIT:
+        output = output[: _RESULT_LIMIT - len(_TOOL_TRUNCATED)] + _TOOL_TRUNCATED
+    return f"[{status}] {name} ({result.call_id})\n{output}"
+
+
+def _render_message(
+    message: CompatMessage, tool_names: dict[str, str], image_count: int, *, essential: bool
+) -> tuple[list[PromptChunk], int]:
+    chunks: list[PromptChunk] = []
+    text: list[str] = []
+    attachments: list[Attachment] = []
+
+    def flush() -> None:
+        if text:
+            chunks.append(
+                PromptChunk(f"{message.role}:\n" + "\n".join(text), tuple(attachments), essential)
+            )
+            text.clear()
+            attachments.clear()
+
+    for part in message.parts:
+        if isinstance(part, str):
+            text.append(part)
+        elif isinstance(part, CompatToolResult):
+            flush()
+            chunks.append(PromptChunk(_format_result(part, tool_names)))
+        elif isinstance(part, CompatCall):
+            tool_names[part.id] = part.name
+            text.append(f"[调用工具] {part.name} ({part.id})\n{part.arguments}")
+        elif part.mime_type is None:
+            text.append("[已略过远程图片，请改用 Base64 图片。]")
+        else:
+            image_count += 1
+            filename = f"image-{image_count}.{_EXTENSIONS.get(part.mime_type, 'bin')}"
+            attachments.append(
+                Attachment(
+                    kind=AttachmentKind.IMAGE,
+                    data_b64=part.source,
+                    mime_type=part.mime_type,
+                    filename=filename,
+                )
+            )
+            text.append(f"[图片附件：{filename}]")
+    flush()
+    return chunks, image_count
+
+
+@dataclass(slots=True)
+class Transcript:
+    request: CompatRequest
+    policy: ToolPolicy
+    system: list[PromptChunk] = field(init=False, default_factory=list)
+    messages: list[list[PromptChunk]] = field(init=False, default_factory=list)
+    preamble: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.preamble = self.policy.preamble()
+        if self.request.system:
+            self.system.append(PromptChunk(f"system:\n{self.request.system}"))
+        first = self.request.leading_system_count
+        latest_user = next(
+            (
+                i
+                for i in range(len(self.request.messages) - 1, -1, -1)
+                if self.request.messages[i].role == "user"
+                and any(
+                    isinstance(part, (str, CompatImage)) for part in self.request.messages[i].parts
+                )
+            ),
+            -1,
+        )
+        tool_names: dict[str, str] = {}
+        image_count = 0
+        for i, message in enumerate(self.request.messages):
+            chunks, image_count = _render_message(
+                message, tool_names, image_count, essential=i == latest_user
+            )
+            self.messages.append(chunks)
+            if i < first:
+                self.system.extend(chunks)
+
+    @property
+    def tools_hash(self) -> str:
+        return digest(self.preamble)
+
+    def _full(self) -> list[PromptChunk]:
+        first = self.request.leading_system_count
+        tools = [PromptChunk(self.preamble, preamble=True)] if self.preamble else []
+        return [
+            *self.system,
+            *tools,
+            *(chunk for group in self.messages[first:] for chunk in group),
+        ]
+
+    def input_tokens(self) -> int:
+        chunks = self._full()
+        return estimate_tokens(
+            sum(len(chunk.text) for chunk in chunks) + 2 * max(0, len(chunks) - 1)
+        )
+
+    def payload(
+        self, limit: int, *, start: int | None, tools_changed: bool = False
+    ) -> tuple[str, list[Attachment]]:
+        if start is None:
+            chunks = self._full()
+        else:
+            chunks = [chunk for group in self.messages[start:] for chunk in group]
+            if not chunks:
+                raise CompatError("请提供新的用户消息或工具结果。")
+            if tools_changed:
+                chunks.insert(0, PromptChunk(self.preamble or _NO_TOOLS, preamble=True))
+        if sum(len(chunk.text) + 2 for chunk in chunks) - 2 > limit:
+            chunks = _fit(chunks, limit)
+        return "\n\n".join(chunk.text for chunk in chunks), [
+            attachment for chunk in chunks for attachment in chunk.attachments
+        ]
+
+
+def _fit(chunks: list[PromptChunk], limit: int) -> list[PromptChunk]:
+    # Keep the latest user message intact, then the tool contract if it fits,
+    # then as much recent context as possible. Emit the retained blocks in order.
+    remaining = limit - len(_TRUNCATED)
+    kept: dict[int, PromptChunk] = {}
+    for i, chunk in enumerate(chunks):
+        if chunk.essential:
+            kept[i] = chunk
+            remaining -= len(chunk.text) + 2
+    if remaining < 0:
+        raise CompatError("最新用户消息及截断提示超出发送上限，请拆分消息后重试。")
+    for i, chunk in enumerate(chunks):
+        if chunk.preamble and len(chunk.text) + 2 <= remaining:
+            kept[i] = chunk
+            remaining -= len(chunk.text) + 2
+    for i in range(len(chunks) - 1, -1, -1):
+        if i in kept or remaining <= 2:
+            continue
+        chunk = chunks[i]
+        if len(chunk.text) + 2 <= remaining:
+            kept[i] = chunk
+            remaining -= len(chunk.text) + 2
+        elif shortened := chunk.shortened(remaining - 2):
+            kept[i] = shortened
+            remaining = 0
+    return [PromptChunk(_TRUNCATED), *(kept[i] for i in sorted(kept))]
+
+
+def parse_reply(text: str, policy: ToolPolicy, input_tokens: int) -> CompatResult:
+    allowed = policy.names
+    output_tokens = estimate_tokens(len(text))
+    if not allowed:
+        return CompatResult((text,), input_tokens, output_tokens)
+    parser = StreamingToolParser()
+    parts: list[str | CompatCall] = []
+
+    def append_text(value: str) -> None:
+        if value:
+            if parts and isinstance(parts[-1], str):
+                parts[-1] += value
+            else:
+                parts.append(value)
+
+    prefix = "toolu_" if policy.request.protocol == "anthropic" else "call_"
+    # Feed up to each closing tag so the parser's separated calls and text
+    # can be put back in wire order, including any rejected tags.
+    sections = text.split(_TOOL_END)
+    for i, section in enumerate(sections):
+        parsed = parser.feed(section + (_TOOL_END if i < len(sections) - 1 else ""))
+        append_text(parsed.visible_text)
+        for call in parsed.tool_calls:
+            if call.name in allowed and "_parse_error" not in call.arguments:
+                try:
+                    arguments = json_text(call.arguments)
+                    arguments.encode("utf-8")
+                except (ValueError, RecursionError):
+                    pass
+                else:
+                    parts.append(CompatCall(prefix + uuid4().hex, call.name, arguments))
+                    continue
+            append_text(call.raw)
+    append_text(parser.flush().visible_text)
+    return CompatResult(tuple(parts) or ("",), input_tokens, output_tokens)
+
+
+def assistant_history(result: CompatResult, request: CompatRequest) -> tuple[CompatMessage, ...]:
+    if request.protocol == "openai":
+        return (CompatMessage("assistant", (result.text, *result.calls)),)
+    if request.protocol == "responses":
+        return tuple(CompatMessage("assistant", (part,)) for part in result.parts)
+    return (CompatMessage("assistant", result.parts),)

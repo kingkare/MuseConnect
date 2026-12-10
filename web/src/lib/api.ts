@@ -1,5 +1,6 @@
 import type {
-  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, GatewayStatus, Health, InfoOverview, MuseActivityInfo,
+  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, CompatCleanupResponse, CompatStatus,
+  GatewayStatus, Health, InfoOverview, MuseActivityInfo,
   MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage, MuseReply,
   MuseSearchHit, MuseSession, MuseTaskInfo, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
   PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, SettingsUpdateResponse,
@@ -84,6 +85,10 @@ export function createApi(token: string) {
     deleteAcpSession: (sessionId: string) => request<{ ok: boolean; session_id: string }>(
       `/api/acp/sessions/${encodeURIComponent(sessionId)}`, token, { method: "DELETE" }),
     cleanupAcpThreads: (all?: boolean) => post<AcpCleanupResponse>("/api/acp/cleanup", { all: Boolean(all) }),
+    compatStatus: (signal?: AbortSignal) => get<CompatStatus>("/api/compat/status", signal),
+    deleteCompatSession: (key: string) => request<{ ok: boolean; removed: boolean; conversation_key: string }>(
+      `/api/compat/sessions/${encodeURIComponent(key)}`, token, { method: "DELETE" }),
+    cleanupCompat: (all: boolean) => post<CompatCleanupResponse>("/api/compat/cleanup", { all }),
     syncTelegramCommands: () => request<TelegramSyncCommandsResponse>(
       "/api/channels/telegram/sync-commands", token, { method: "POST" }),
     getPushConfig: (signal?: AbortSignal) => get<PushConfigResponse>("/api/push/config", signal),

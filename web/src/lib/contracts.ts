@@ -2,6 +2,7 @@ export type ImChannel = "qq" | "qq_bot" | "telegram" | "feishu" | "dingtalk" | "
 export type ChannelType = ImChannel | "web";
 export type SessionId = string | null;
 export type TtsProvider = "edge" | "cartesia" | "openai" | "elevenlabs" | "custom";
+export type CompatMode = "side" | "main" | "ephemeral";
 
 export interface Health {
   ok: boolean;
@@ -121,6 +122,15 @@ export interface SettingsView {
     warm_pool_size: number;
   };
   update: { repo: string };
+  api: {
+    enabled: boolean;
+    keys: string;
+    has_keys: boolean;
+    default_mode: CompatMode;
+    tools_enabled: boolean;
+    max_prompt_chars: number;
+    side_idle_hours: number;
+  };
 }
 
 export interface SettingsUpdateResponse {
@@ -301,6 +311,36 @@ export interface AcpStatusResponse {
 }
 
 export interface AcpCleanupResponse {
+  ok: boolean;
+  removed: number;
+}
+
+export interface CompatSession {
+  conversation_key: string;
+  session_id: SessionId;
+  mode: "side" | "main";
+  title: string;
+  client: string;
+  model: string;
+  protocol: "openai" | "anthropic" | "responses";
+  turns: number;
+  created_at: string;
+  last_used_at: string;
+}
+
+export interface CompatStatus {
+  enabled: boolean;
+  default_mode: CompatMode;
+  tools_enabled: boolean;
+  keys_configured: boolean;
+  admin_token_configured: boolean;
+  models: { id: string; mode: CompatMode | "default"; description: string }[];
+  endpoints: string[];
+  sessions: CompatSession[];
+  stats: { requests_total: number; active_requests: number; errors_total: number };
+}
+
+export interface CompatCleanupResponse {
   ok: boolean;
   removed: number;
 }

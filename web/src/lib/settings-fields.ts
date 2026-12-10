@@ -1,7 +1,7 @@
 import { imPlatforms, isImChannel } from "./channels";
-import type { ImChannel, SettingsView, TtsProvider } from "./contracts";
+import type { CompatMode, ImChannel, SettingsView, TtsProvider } from "./contracts";
 
-type SettingsSections = SettingsView["channels"] & Pick<SettingsView, "voice" | "muse" | "acp" | "update">;
+type SettingsSections = SettingsView["channels"] & Pick<SettingsView, "voice" | "muse" | "acp" | "update" | "api">;
 export type SettingsSection = keyof SettingsSections;
 export type SettingValue = string | boolean;
 export type SettingsEdits = Partial<Record<SettingsSection, Record<string, SettingValue>>>;
@@ -16,7 +16,8 @@ export type SettingField<Key extends string = string> = {
 } & (
   | { kind: "text"; placeholder?: string; presets?: readonly string[] }
   | { kind: "textarea"; placeholder?: string }
-  | { kind: "secret" | "switch" }
+  | { kind: "secret"; multiple?: boolean }
+  | { kind: "switch" }
   | { kind: "select"; options: ReadonlyArray<readonly [value: string, label: string]> }
   | { kind: "number"; min: number; max: number; integer?: boolean }
 );
@@ -34,6 +35,12 @@ export const ttsProviderLabels = {
   elevenlabs: "ElevenLabs",
   custom: "自定义 TTS",
 } satisfies Record<TtsProvider, string>;
+
+export const compatModeLabels = {
+  side: "旁支对话",
+  main: "主对话",
+  ephemeral: "临时对话",
+} satisfies Record<CompatMode, string>;
 
 const ttsProviderOptions = [
   ["edge", "Edge TTS（免费内置）"],
@@ -165,9 +172,23 @@ export const settingsFields = {
     { key: "warm_pool_size", label: "预热会话数", kind: "number", min: 0, max: 10, integer: true },
   ],
   update: [{ key: "repo", label: "GitHub 更新仓库", kind: "text", placeholder: "znc15/MuseConnect", hint: "填写 owner/repo，例如 znc15/MuseConnect。" }],
+  api: [
+    { key: "enabled", label: "启用", kind: "switch" },
+    { key: "keys", label: "API 密钥", kind: "secret", multiple: true, wide: true,
+      hint: "多个密钥用逗号分隔；未配置时仅 ADMIN_TOKEN 可用。" },
+    { key: "default_mode", label: "默认会话模式", kind: "select", hint: "使用 muse 模型时采用此模式。",
+      options: [
+        ["side", `${compatModeLabels.side}（推荐，相互隔离）`],
+        ["main", `${compatModeLabels.main}（与 IM、网页共享）`],
+        ["ephemeral", `${compatModeLabels.ephemeral}（用后即删）`],
+      ] },
+    { key: "tools_enabled", label: "启用工具调用", kind: "switch", hint: "将 Claude Code 等客户端的工具调用转换为文本协议。" },
+    { key: "max_prompt_chars", label: "最大提示词长度（字符）", kind: "number", min: 4000, max: 2000000, integer: true },
+    { key: "side_idle_hours", label: "空闲旁支清理（小时）", kind: "number", min: 0, max: 8760, integer: true, hint: "0 表示不清理。" },
+  ],
 } as const satisfies { [S in SettingsSection]: readonly SettingField<keyof SettingsSections[S] & string>[] };
 
-const sectionLabels = { voice: "语音与多模态", muse: "Muse 行为", acp: "ACP", update: "更新检查" };
+const sectionLabels = { voice: "语音与多模态", muse: "Muse 行为", acp: "ACP", update: "更新检查", api: "API 兼容" };
 
 export function isSettingsSection(section: string): section is SettingsSection {
   return isImChannel(section) || Object.hasOwn(sectionLabels, section);

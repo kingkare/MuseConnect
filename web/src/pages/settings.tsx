@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  AudioLines, ChevronDown, CircleCheck, Copy, KeyRound, LoaderCircle, Mic, Network, RadioTower,
+  AudioLines, ChevronDown, CircleCheck, Copy, KeyRound, LoaderCircle, Mic, Network, Plug, RadioTower,
   RotateCcw, Save, SquareTerminal, Timer, Volume2, Waypoints,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
@@ -25,10 +25,12 @@ const tabs = [
   { id: "voice", label: "语音与多模态", icon: AudioLines },
   { id: "muse", label: "Muse 行为", icon: Timer },
   { id: "tools", label: "ACP 与更新", icon: SquareTerminal },
+  { id: "api", label: "API 兼容", icon: Plug },
 ] as const;
 const fieldClasses = { label: "settings-field-label", field: "settings-input-surface", input: "settings-input-text" };
 const tabLabels = { scrollLeft: "向左浏览设置分类", scrollRight: "向右浏览设置分类" };
 const sttFields = settingsFields.voice.filter(({ key }) => key.startsWith("stt_"));
+const [apiEnabledField, apiKeyField, ...apiBehaviorFields] = settingsFields.api;
 const defaultTtsTestText = "你好，这是 MuseConnect 语音合成测试。";
 const enabledField = { key: "enabled", label: "启用此平台", kind: "switch" } as const;
 type Tab = typeof tabs[number]["id"];
@@ -45,9 +47,9 @@ interface Editor {
 const fieldId = (section: SettingsSection, key: string) => `settings-${section}-${key}`;
 const sectionNames = (sections: string[]) => [...new Set(sections)].map(settingsSectionLabel).join("、");
 
-function SecretField({ id, field, configured, mask, edit, busy, onChange, error }: {
-  id: string; field: SettingField; configured: boolean; mask: string; edit?: SettingValue;
-  busy: boolean; onChange: (value?: SettingValue) => void; error?: string;
+function SecretField({ id, field, configured, mask, edit, busy, onChange, error, action }: {
+  id: string; field: Extract<SettingField, { kind: "secret" }>; configured: boolean; mask: string; edit?: SettingValue;
+  busy: boolean; onChange: (value?: SettingValue) => void; error?: string; action?: ReactNode;
 }) {
   const [focused, setFocused] = useState(false);
   const clearing = configured && edit === "";
@@ -55,13 +57,23 @@ function SecretField({ id, field, configured, mask, edit, busy, onChange, error 
   // a no-op unless the user chooses the explicit clear action. While focused,
   // keep the mask out of the editable value so it can't be partially replaced.
   const value = typeof edit === "string" ? edit : configured && !focused ? mask : "";
-  return <div className={field.wide ? "settings-secret settings-field-wide" : "settings-secret"}>
-    <Input id={id} name={field.key} label={field.label} type="password" value={value} readOnly={busy}
+  const changeText = (text: string) => onChange(text.trim() && text !== mask ? text : undefined);
+  const input = <Input id={id} name={field.key} label={field.label} type="password" value={value} readOnly={busy}
       placeholder={configured && edit === undefined && focused ? mask : undefined}
       classNames={fieldClasses} autoComplete="new-password" autoCapitalize="off" spellCheck={false} error={error}
       aria-describedby={[configured ? `${id}-state` : "", field.hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
-      onChange={(text) => onChange(text.trim() && text !== mask ? text : undefined)} />
+      onChange={changeText} onPaste={field.multiple ? (event) => {
+        const pasted = event.clipboardData.getData("text");
+        if (busy || !/[\r\n]/.test(pasted)) return;
+        // Password inputs strip line breaks. Keep pasted key lists separated.
+        event.preventDefault();
+        const input = event.currentTarget;
+        changeText(input.value.slice(0, input.selectionStart ?? 0) + pasted.trim().replace(/[\r\n]+/g, ",")
+          + input.value.slice(input.selectionEnd ?? input.value.length));
+      } : undefined} />;
+  return <div className={field.wide ? "settings-secret settings-field-wide" : "settings-secret"}>
+    {action ? <div className="settings-secret-entry">{input}{action}</div> : input}
     {configured && <div className="settings-secret-state">
       <p id={`${id}-state`} aria-live="polite"><KeyRound size={13} aria-hidden="true" />
         {clearing ? "保存后清除" : edit ? "保存后替换" : "已配置（留空不改或输入新密钥覆盖）"}
@@ -76,7 +88,9 @@ function SecretField({ id, field, configured, mask, edit, busy, onChange, error 
   </div>;
 }
 
-function Field({ section, field, editor }: { section: SettingsSection; field: SettingField; editor: Editor }) {
+function Field({ section, field, editor, secretAction }: {
+  section: SettingsSection; field: SettingField; editor: Editor; secretAction?: ReactNode;
+}) {
   const { view, edits, busy, issue, change } = editor;
   const id = fieldId(section, field.key);
   const saved = readSection(view, section);
@@ -87,16 +101,23 @@ function Field({ section, field, editor }: { section: SettingsSection; field: Se
   if (!isSettingFieldVisible(field, saved, edits[section])) return null;
   if (field.kind === "secret") {
     return <SecretField id={id} field={field} configured={saved[`has_${field.key}`] === true}
-      edit={edit} mask={view.secret_mask} busy={busy} onChange={set} error={error} />;
+      edit={edit} mask={view.secret_mask} busy={busy} onChange={set} error={error} action={secretAction} />;
   }
+  const describedBy = [field.hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined;
   if (field.kind === "switch") {
-    return <Button id={id} name={field.key} variant="ghost" role="switch" aria-checked={value === true}
+    const toggle = <Button id={id} name={field.key} variant="ghost" role="switch" aria-checked={value === true}
+      aria-invalid={!!error || undefined} aria-describedby={describedBy}
       className="settings-switch" disabled={busy} onClick={() => set(value !== true)}>
       <span>{field.label}</span><span className="settings-switch-track" aria-hidden="true"><span /></span>
     </Button>;
+    if (!describedBy) return toggle;
+    return <div className="settings-field">
+      {toggle}
+      {field.hint && <p className="settings-field-hint" id={`${id}-help`}>{field.hint}</p>}
+      {error && <span className="field-error" id={`${id}-error`} role="alert">{error}</span>}
+    </div>;
   }
 
-  const describedBy = [field.hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined;
   const presets = field.kind === "text" ? field.presets : undefined;
   const wide = field.wide || presets || field.kind === "textarea";
   return <div className={wide ? "settings-field settings-field-wide" : "settings-field"}>
@@ -139,13 +160,52 @@ function Fields({ section, editor, fields = settingsFields[section] }: {
   </div>;
 }
 
-function SettingsPanel({ id, title, icon: Icon, children }: {
-  id: string; title: string; icon: typeof Mic; children: ReactNode;
+function SettingsPanel({ id, title, icon: Icon, action, children }: {
+  id: string; title: string; icon: typeof Mic; action?: ReactNode; children: ReactNode;
 }) {
+  const heading = <div className="section-heading"><Icon size={19} aria-hidden="true" /><h2 id={id}>{title}</h2></div>;
   return <section className="panel settings-panel" aria-labelledby={id}>
-    <div className="section-heading"><Icon size={19} aria-hidden="true" /><h2 id={id}>{title}</h2></div>
+    {action ? <header className="settings-panel-heading">{heading}{action}</header> : heading}
     {children}
   </section>;
+}
+
+function ApiSettingsPanel({ editor, notify }: { editor: Editor; notify: Notify }) {
+  const [showGenerated, setShowGenerated] = useState(false);
+  const draft = editor.edits.api?.keys;
+  const generated = showGenerated && typeof draft === "string" && draft;
+  const keyEditor: Editor = { ...editor, change(section, field, value) {
+    setShowGenerated(false);
+    editor.change(section, field, value);
+  } };
+
+  function generate() {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    const key = "sk-muse-" + Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    editor.change("api", apiKeyField, key);
+    setShowGenerated(true);
+  }
+
+  return <SettingsPanel id="settings-api-title" title="API 兼容（2API）" icon={Plug}
+    action={<Field section="api" field={apiEnabledField} editor={editor} />}>
+    <div className="settings-fields">
+      <Field section="api" field={apiKeyField} editor={keyEditor}
+        secretAction={<Button variant="outline" size="sm" className="action-button" disabled={editor.busy} onClick={generate}>
+          <KeyRound size={15} aria-hidden="true" />生成密钥
+        </Button>} />
+      {generated && <div className="settings-generated-key settings-field-wide">
+        <div>
+          <p role="status">请立即复制，保存后将被遮盖</p>
+          <code className="technical">{generated}</code>
+        </div>
+        <Button variant="outline" size="sm" className="action-button" aria-label="复制生成的 API 密钥"
+          onClick={() => void copyText(generated, "已复制 API 密钥", notify)}>
+          <Copy size={14} aria-hidden="true" />复制
+        </Button>
+      </div>}
+      {apiBehaviorFields.map((field) => <Field key={field.key} section="api" field={field} editor={editor} />)}
+    </div>
+  </SettingsPanel>;
 }
 
 type TtsPreview = { audioUrl: string; summary: string } | { error: string; authFailed?: boolean };
@@ -407,7 +467,7 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
     <header className="page-heading settings-heading">
       <div className="settings-heading-copy">
         <h1>系统设置</h1>
-        <p>可视化管理 6 大 IM 平台、语音多模态、Muse 轮询与 ACP 参数；保存后立即写入 SQLite 并热生效，无需重启容器。</p>
+        <p>管理 6 大 IM 平台、语音多模态、Muse 轮询、ACP 与 API 兼容。保存后立即生效。</p>
       </div>
       <div className="page-actions settings-actions" data-dirty={dirty}>
         <div className="settings-action-status" role="status">
@@ -466,6 +526,9 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
           <SettingsPanel id="settings-acp-title" title="ACP" icon={SquareTerminal}><Fields section="acp" editor={editor} /></SettingsPanel>
           <SettingsPanel id="settings-update-title" title="更新检查" icon={RadioTower}><Fields section="update" editor={editor} /></SettingsPanel>
         </div>}
+      </TabsContent>
+      <TabsContent value="api" className="settings-tab-panel">
+        {tab === "api" && <ApiSettingsPanel editor={editor} notify={notify} />}
       </TabsContent>
     </Tabs>}
   </form>;

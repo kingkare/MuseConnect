@@ -125,7 +125,7 @@ def test_get_settings_contract_masks_every_configured_secret(runtime) -> None:
     response = client.get("/api/settings")
     assert response.status_code == 200
     view = response.json()
-    assert view.keys() == {"source", "secret_mask", "channels", "voice", "muse", "acp", "update"}
+    assert view.keys() == {"source", "secret_mask", "channels", "voice", "muse", "acp", "update", "api"}
     assert view["source"] == "env"
     assert view["secret_mask"] == "••••••••"
     assert view["channels"].keys() == set(IM_CHANNELS)

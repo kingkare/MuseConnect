@@ -96,6 +96,9 @@ _SECTION_FIELDS = {
         "compact_threshold_chars",
         "warm_pool_size",
     ),
+    "api": _prefixed(
+        "api", "enabled", "keys", "default_mode", "tools_enabled", "max_prompt_chars", "side_idle_hours"
+    ),
     "update": {"repo": "update_check_repo"},
 }
 _FIELD_LABELS = {
@@ -114,6 +117,7 @@ _SECRET_FIELDS = {
     "discord_bot_token",
     "stt_api_key",
     "tts_api_key",
+    "api_keys",
 }
 _WEBHOOK_PATHS = {"qq_bot": "/webhooks/qq-bot", "feishu": "/webhooks/feishu"}
 _CHOICES = {
@@ -126,6 +130,7 @@ _CHOICES = {
     "tts_default_mode": tuple(mode.value for mode in VoiceMode),
     "acp_default_mode": ("local_coding", "cloud_muse"),
     "acp_approval_mode": ("ask", "read_only", "auto"),
+    "api_default_mode": ("side", "main", "ephemeral"),
 }
 _RANGES = {
     "muse_watch_interval_sec": (0.5, 60.0),
@@ -134,6 +139,8 @@ _RANGES = {
     "muse_media_quiet_sec": (1.0, 120.0),
     "acp_compact_threshold_chars": (20000, 2000000),
     "acp_warm_pool_size": (0, 10),
+    "api_max_prompt_chars": (4000, 2000000),
+    "api_side_idle_hours": (0, 8760),
 }
 _ONEBOT_CONNECTION_FIELDS = {"onebot_enabled", "onebot_mode", "onebot_forward_ws_url"}
 _REPO_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")

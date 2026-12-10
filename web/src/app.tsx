@@ -16,6 +16,7 @@ import { OverviewPage } from "@/pages/overview";
 const AboutPage = lazy(() => import("@/pages/about").then(({ AboutPage }) => ({ default: AboutPage })));
 const AcpPage = lazy(() => import("@/pages/acp").then(({ AcpPage }) => ({ default: AcpPage })));
 const ActivityPage = lazy(() => import("@/pages/activity").then(({ ActivityPage }) => ({ default: ActivityPage })));
+const ApiAccessPage = lazy(() => import("@/pages/api-access").then(({ ApiAccessPage }) => ({ default: ApiAccessPage })));
 const ApprovalsPage = lazy(() => import("@/pages/approvals").then(({ ApprovalsPage }) => ({ default: ApprovalsPage })));
 const ChatPage = lazy(() => import("@/pages/chat").then(({ ChatPage }) => ({ default: ChatPage })));
 const CookiePage = lazy(() => import("@/pages/cookie").then(({ CookiePage }) => ({ default: CookiePage })));
@@ -110,6 +111,7 @@ function Console({
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
         {page === "info" && <InfoPage api={api} go={go} notify={notify} />}
         {page === "acp" && <AcpPage api={api} notify={notify} />}
+        {page === "api-access" && <ApiAccessPage api={api} notify={notify} go={go} />}
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "push" && <PushPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}

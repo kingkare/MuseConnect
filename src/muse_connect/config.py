@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -11,6 +12,7 @@ from muse_connect.models import VoiceMode
 
 DEFAULT_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
 DEFAULT_CARTESIA_VERSION = "2026-08-14"
+ApiMode = Literal["side", "main", "ephemeral"]
 
 
 def _parse_csv_set(raw: str) -> set[str]:
@@ -38,6 +40,14 @@ class Settings(BaseSettings):
 
     # Web Admin security
     admin_token: str = Field(default="", alias="ADMIN_TOKEN")
+
+    # OpenAI / Anthropic compatibility API
+    api_enabled: bool = Field(default=True, alias="API_ENABLED")
+    api_keys: str = Field(default="", alias="API_KEYS", repr=False)
+    api_default_mode: ApiMode = Field(default="side", alias="API_DEFAULT_MODE")
+    api_tools_enabled: bool = Field(default=True, alias="API_TOOLS_ENABLED")
+    api_max_prompt_chars: int = Field(default=200000, alias="API_MAX_PROMPT_CHARS", ge=4000, le=2000000)
+    api_side_idle_hours: int = Field(default=72, alias="API_SIDE_IDLE_HOURS", ge=0, le=8760)
 
     # Proxy settings
     proxy_enabled: bool | None = Field(default=None, alias="PROXY_ENABLED")

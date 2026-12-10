@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   Activity, BellRing, ChevronRight, Compass, Info, KeyRound, LayoutGrid, LogOut, Menu, MessageSquare,
-  Monitor, Moon, Network, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun,
+  Monitor, Moon, Network, Plug, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/motion/button/base";
@@ -22,6 +22,7 @@ const navGroups = [
   { id: "platforms", title: "平台与自动化", items: [
     { id: "push", path: "/push", title: "主动推送", icon: BellRing },
     { id: "acp", path: "/acp", title: "ACP 接入", icon: SquareTerminal },
+    { id: "api-access", path: "/api-access", title: "API 接入", icon: Plug },
   ] },
   { id: "system", title: "系统", items: [
     { id: "settings", path: "/settings", title: "系统设置", icon: SlidersHorizontal },
