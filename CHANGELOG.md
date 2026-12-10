@@ -4,6 +4,26 @@
 
 ---
 
+## [0.5.4] - 2026-12-10
+
+### 新增与优化（Added & Improved）
+- **可扩展多提供方自定义 TTS 架构（关闭 #2）**：
+  - 将原先写死的 `edge-tts` 重构为可扩展的 `TTSProvider` 注册表架构，保留 `edge`（免费微软 Edge TTS）为默认提供方并 100% 向后兼容，现内置 **5 大提供方**：
+    - **Edge TTS (`edge`)**：免费内置，零配置开箱即用。
+    - **Cartesia (`cartesia`)**：原生接入 Cartesia Sonic 官方接口（`POST /tts/bytes`，默认模型 `sonic-3.6`、`Cartesia-Version: 2026-08-14`、`Authorization: Bearer`，复用 `TTS_VOICE` 为 Voice ID，支持语言设置及 FFmpeg 转 OGG；未填写密钥时 IM 语音自动回退 Edge，控制台试听则明确提示配置；401/403 密钥无效时触发明确错误告警而绝不静默吞错）。
+    - **OpenAI 及兼容接口 (`openai`)**：兼容 `/audio/speech`（OpenAI、Kokoro-FastAPI、CosyVoice、SiliconFlow、NewAPI 等），支持无密钥本地地址，并自动将 `TTS_RATE` 换算为数值 `speed`。
+    - **ElevenLabs (`elevenlabs`)**：原生支持 `/v1/text-to-speech/{voice_id}`（`xi-api-key`，默认 `eleven_multilingual_v2`）。
+    - **通用自定义 HTTP TTS (`custom`)**：适配 Fish Audio、MiniMax、GPT-SoVITS、ChatTTS、IndexTTS 等任意自托管或第三方接口；支持自定义 JSON 请求头 `TTS_CUSTOM_HEADERS`（`{{api_key}}`）与请求体模板 `TTS_CUSTOM_BODY`（`{{text}}`、`{{voice}}`、`{{model}}`、`{{language}}`、`{{rate}}`、`{{speed}}`、`{{api_key}}`），自动兼容原始音频流与 JSON Base64 响应并经 FFmpeg 转码。
+  - 所有 TTS 提供方统一遵循 `tts` 代理作用域与 `PROXY_ONLY` 严格防泄漏策略，且不在日志或提示中暴露任何密钥。
+- **运行期热更新、鉴权告警与在线试听**：
+  - `RuntimeSettingsManager` 新增全套 TTS 热更新字段（`TTS_PROVIDER`、`TTS_API_BASE_URL`、`TTS_API_KEY`、`TTS_MODEL`、`TTS_LANGUAGE`、`TTS_CARTESIA_VERSION`、`TTS_CUSTOM_HEADERS`、`TTS_CUSTOM_BODY`），支持 URL/JSON 校验与 `TTS_API_KEY` 脱敏/清除。
+  - 新增 `POST /api/settings/tts/test` 试听接口，支持未保存草稿直接试听并返回 MP3 音频与耗时、体积及鉴权诊断；IM 路由遇 `TTSAuthError` 时记录 `error` 级动态并向用户明确提示。
+- **beUI 控制台 TTS 配置与总览升级**：
+  - **系统设置 → 语音与多模态** 升级为「语音合成 · TTS」，随提供方动态展示字段、提示与常用模型/音色预设，内置 **「试听测试」** 播放器与鉴权错误高亮提示。
+  - **总览 → 多模态** 展示当前 TTS 提供方与配置就绪状态。
+
+---
+
 ## [0.5.3] - 2026-12-10
 
 ### 修复与新增（Fixed & Added）
