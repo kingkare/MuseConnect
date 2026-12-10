@@ -107,6 +107,7 @@ export interface SettingsView {
   };
   muse: {
     interject_enabled: boolean;
+    yolo_mode: boolean;
     watch_interval_sec: number;
     reply_timeout_sec: number;
     reply_quiet_sec: number;

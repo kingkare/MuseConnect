@@ -151,6 +151,7 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "reply_quiet_sec": 1.5,
             "media_quiet_sec": 15.0,
             "interject_enabled": True,
+            "yolo_mode": False,
         },
         "acp": {
             "enabled": True,

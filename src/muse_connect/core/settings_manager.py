@@ -89,6 +89,7 @@ _SECTION_FIELDS = {
         "reply_quiet_sec",
         "media_quiet_sec",
         "interject_enabled",
+        "yolo_mode",
     ),
     "acp": _prefixed(
         "acp",

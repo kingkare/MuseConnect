@@ -88,10 +88,13 @@ class Settings(BaseSettings):
     muse_reply_quiet_sec: float = Field(default=1.5, alias="MUSE_REPLY_QUIET_SEC")
     muse_media_quiet_sec: float = Field(default=15.0, alias="MUSE_MEDIA_QUIET_SEC")
     muse_interject_enabled: bool = Field(default=True, alias="MUSE_INTERJECT_ENABLED")
+    muse_yolo_mode: bool = Field(default=False, alias="MUSE_YOLO_MODE")
 
     # Proactive push
     proactive_push_enabled: bool = Field(default=True, alias="PROACTIVE_PUSH_ENABLED")
-    proactive_push_targets: str = Field(default="qq,telegram", alias="PROACTIVE_PUSH_TARGETS")
+    proactive_push_targets: str = Field(
+        default="qq,qq_bot,telegram,feishu,dingtalk,discord", alias="PROACTIVE_PUSH_TARGETS"
+    )
     proactive_push_routes: str = Field(default="", alias="PROACTIVE_PUSH_ROUTES")
     proactive_forward_mode: str = Field(default="all_unhandled", alias="PROACTIVE_FORWARD_MODE")
     proactive_watch_bound_sessions: bool = Field(

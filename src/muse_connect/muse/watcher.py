@@ -31,6 +31,7 @@ class MuseWatcher:
         should_watch_bound_sessions: Callable[[], bool] | None = None,
         on_bound_session_message: Callable[[SessionBinding, MuseMessage], Awaitable[None]] | None = None,
         is_push_enabled: Callable[[], bool] | None = None,
+        is_yolo_enabled: Callable[[], bool] | None = None,
     ) -> None:
         self.muse = muse
         self.store = store
@@ -47,6 +48,7 @@ class MuseWatcher:
         self._should_watch_bound_sessions = should_watch_bound_sessions
         self._on_bound_session_message = on_bound_session_message
         self._is_push_enabled = is_push_enabled
+        self._is_yolo_enabled = is_yolo_enabled
         self._auth_alerted = False
         self._failures = 0
         self._poll_lock = asyncio.Lock()
@@ -182,10 +184,12 @@ class MuseWatcher:
             await self._poll_main(include_quoted=include_quoted, push_enabled=push_enabled)
             await self._poll_bound_sessions(include_quoted=include_quoted, push_enabled=push_enabled)
 
+            yolo = bool(self._is_yolo_enabled and self._is_yolo_enabled())
             for approval in await self.muse.list_pending_approvals():
-                if await self.store.mark_event_handled(
+                marked = await self.store.mark_event_handled(
                     f"approval:{approval.approval_id}", origin_channel="watcher"
-                ):
+                )
+                if marked or yolo:
                     await self.on_approval(approval)
         except MuseAuthError as exc:
             self.last_error = str(exc)

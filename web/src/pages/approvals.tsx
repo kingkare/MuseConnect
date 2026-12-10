@@ -1,10 +1,10 @@
 import { useRef, useState } from "react";
-import { CircleCheck, RefreshCw, ShieldCheck } from "lucide-react";
+import { CircleCheck, RefreshCw, ShieldCheck, Zap } from "lucide-react";
 import { ApprovalCard, type ApprovalCardStatus } from "@/components/agents/approval-card";
 import { Button } from "@/components/motion/button/base";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
-import { Busy, EmptyState, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
-import type { Resource } from "@/hooks/use-resource";
+import { Badge, Busy, EmptyState, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
+import { useResource, type Resource } from "@/hooks/use-resource";
 import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
 import type { ApprovalChoice, ApprovalRequest } from "@/lib/contracts";
 import { stampLabel } from "@/lib/presentation";
@@ -37,7 +37,10 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
 }) {
   const [filter, setFilter] = useState<ApprovalFilter>("all");
   const [processing, setProcessing] = useState<Record<string, string>>({});
+  const [togglingYolo, setTogglingYolo] = useState(false);
   const locked = useRef(new Set<string>());
+  const settings = useResource(api.getSettings);
+  const yoloEnabled = settings.data?.muse.yolo_mode === true;
   const entries = approvals.data ?? [];
   const pending = entries.filter(({ status }) => status === "pending").length;
   const shown = entries
@@ -71,9 +74,34 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
     }
   }
 
+  async function toggleYolo() {
+    if (togglingYolo || !settings.data) return;
+    const next = !yoloEnabled;
+    setTogglingYolo(true);
+    try {
+      const saved = await api.updateSettings({ muse: { yolo_mode: next } });
+      settings.update(() => saved.settings);
+      notify({
+        title: next ? "YOLO 自动审批已开启" : "YOLO 自动审批已关闭",
+        description: next ? "Muse 的文件上传与操作审批将自动批准。" : "后续审批请求将恢复人工确认。",
+        status: "success",
+      });
+      if (next) void approvals.refresh();
+    } catch (error) {
+      notify({ title: "切换 YOLO 模式失败", description: errorText(error), status: "error" });
+    } finally {
+      setTogglingYolo(false);
+    }
+  }
+
   return (
     <div className="page approvals-page">
       <PageHeading title="人工审批">
+        {yoloEnabled && <Badge tone="warning">YOLO 自动审批中</Badge>}
+        <Button variant={yoloEnabled ? "primary" : "outline"} size="sm" className="action-button"
+          onClick={() => void toggleYolo()} disabled={!settings.data || togglingYolo} aria-pressed={yoloEnabled}>
+          <Zap size={15} aria-hidden="true" />{yoloEnabled ? "关闭 YOLO" : "开启 YOLO"}
+        </Button>
         <Button variant="outline" size="sm" className="action-button" onClick={() => void approvals.refresh()} disabled={approvals.loading}>
           <RefreshCw size={15} className={approvals.loading ? "motion-safe:animate-spin" : ""} />刷新
         </Button>

@@ -321,7 +321,7 @@ class PushRoute(BaseModel):
 
 class ProactivePushConfig(BaseModel):
     enabled: bool = True
-    channels: list[str] = Field(default_factory=lambda: ["qq", "telegram"])
+    channels: list[str] = Field(default_factory=lambda: [c.value for c in IM_CHANNELS])
     routes: list[PushRoute] = Field(default_factory=list)
     include_admins: bool = True
     fallback_to_allowed: bool = True

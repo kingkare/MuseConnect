@@ -64,11 +64,19 @@ from muse_connect.proxy import (
 from muse_connect.store import StateStore
 
 if TYPE_CHECKING:
+    from muse_connect.core.settings_manager import RuntimeSettingsManager
     from muse_connect.media.stt import STTClient
     from muse_connect.media.tts import TTSClient
 
 _PRIVATE_ADMIN_COMMANDS = {"/main", "/chats", "/thread", "/open", "/use"}
-_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {"/status", "/approve", "/proxy", "/sync", "/push"}
+_ADMIN_COMMANDS = _PRIVATE_ADMIN_COMMANDS | {
+    "/status",
+    "/approve",
+    "/proxy",
+    "/sync",
+    "/push",
+    "/yolo",
+}
 _INFO_ALIASES = {
     "overview": "",
     "account": "muse",
@@ -173,6 +181,8 @@ class MessageRouter:
         proxy_manager: ProxyManager | None = None,
         started_at: datetime | None = None,
         push_manager: PushConfigManager | None = None,
+        settings_manager: RuntimeSettingsManager | None = None,
+        wake_watcher: Callable[[], None] | None = None,
     ) -> None:
         self.settings = settings
         self.muse = muse
@@ -181,6 +191,8 @@ class MessageRouter:
         self.stt = stt
         self.tts = tts
         self.push_manager = push_manager or PushConfigManager(settings)
+        self.settings_manager = settings_manager
+        self.wake_watcher = wake_watcher
         self.started_at = started_at if started_at is not None else utc_now()
         self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._main_chat_lock = asyncio.Lock()
@@ -192,6 +204,7 @@ class MessageRouter:
         self._approval_requests: dict[str, ApprovalRequest] = {}
         self._deciding_approvals: set[str] = set()
         self._settled_approvals: dict[str, str] = {}
+        self._notified_approvals: dict[str, None] = {}
         self._pick_seq = 0
         self._pick_tokens: dict[str, tuple[str, str, str, str]] = {}
         self._chat_choices: dict[str, list[str]] = {}
@@ -316,6 +329,9 @@ class MessageRouter:
             return await self._say(adapter, message, await self._status_reply())
         if command == "/push":
             return await self._push_command(adapter, message, key, argument)
+        if command == "/yolo":
+            response, ok = await self._yolo_command(argument, message.channel)
+            return await self._say(adapter, message, response) and ok
         if command == "/sync":
             if message.channel != ChannelType.TELEGRAM:
                 await self._say(adapter, message, "请在 Telegram 使用 /sync 同步命令菜单。")
@@ -486,6 +502,7 @@ class MessageRouter:
                 ]
                 if is_admin:
                     lines.append("/status 服务状态 · /approve <ID> <yes|no|选项ID> 处理审批")
+                    lines.append("/yolo [on|off|status] 自动批准 Muse 审批（YOLO 模式）")
                     lines.append("/proxy 查看代理 · /proxy only on|off 切换仅走代理")
                     lines.append("/push 查看推送状态 · /push here 订阅当前聊天")
                     if telegram:
@@ -1745,7 +1762,93 @@ class MessageRouter:
         await self._record_push("主动发送 IM 消息", result)
         return result
 
+    async def _yolo_command(self, argument: str, channel: ChannelType) -> tuple[str, bool]:
+        arg = argument.strip().lower()
+        if arg in ("", "status"):
+            state = "已开启（自动批准 Muse 审批请求）" if self.settings.muse_yolo_mode else "已关闭"
+            return f"YOLO 模式：{state}\n用法：/yolo [on|off|status]", True
+        if arg not in ("on", "off"):
+            return "用法：/yolo [on|off|status]", False
+        enabled = arg == "on"
+        if self.settings_manager is not None:
+            await self.settings_manager.update(self.store, {"muse": {"yolo_mode": enabled}})
+        else:
+            self.settings.muse_yolo_mode = enabled
+        if enabled and self.wake_watcher is not None:
+            self.wake_watcher()
+        await self.store.record_activity(
+            kind="approval",
+            title=f"已{'开启' if enabled else '关闭'} YOLO 自动审批模式",
+            channel=channel.value,
+            metadata={"yolo_mode": enabled},
+        )
+        return (
+            "YOLO 模式已开启：Muse 的文件上传与操作审批将自动批准。"
+            if enabled
+            else "YOLO 模式已关闭：Muse 审批请求将恢复人工确认。",
+            True,
+        )
+
+    @classmethod
+    def _yolo_choice(cls, approval: ApprovalRequest) -> str:
+        choice = cls._reaction_choice(approval, approve=True)
+        if choice != "yes" or not approval.choices:
+            return choice
+        for item in approval.choices:
+            if item.style != "danger":
+                return item.id
+        return choice
+
     async def handle_approval_event(self, approval: ApprovalRequest) -> None:
+        if approval.approval_id in self._settled_approvals:
+            return
+        if self.settings.muse_yolo_mode:
+            if approval.approval_id in self._deciding_approvals:
+                return
+            decision = self._yolo_choice(approval)
+            try:
+                result = await self._resolve_approval(
+                    approval.approval_id, decision, channel=ChannelType.WEB, source=None
+                )
+            except MuseAuthError as exc:
+                await self.handle_auth_error(str(exc))
+                return
+            except (MuseError, ProxyRequiredError) as exc:
+                proxy_error = exc if isinstance(exc, ProxyRequiredError) else exc.__cause__
+                if isinstance(proxy_error, ProxyRequiredError):
+                    await self._record_proxy_block(proxy_error, ChannelType.WEB)
+                if approval.approval_id not in self._notified_approvals:
+                    await self.store.record_activity(
+                        level="warn",
+                        kind="approval",
+                        title="YOLO 自动批准失败，已转人工审批",
+                        detail=approval.title,
+                        session_id=approval.session_id,
+                        metadata={"approval_id": approval.approval_id, "decision": decision},
+                    )
+            else:
+                if result is not None and result[0].status != "pending":
+                    await self.store.record_activity(
+                        level="info",
+                        kind="approval",
+                        title="YOLO 模式已自动批准",
+                        detail=approval.title,
+                        session_id=approval.session_id,
+                        metadata={
+                            "approval_id": approval.approval_id,
+                            "decision": decision,
+                            "status": result[0].status,
+                            "yolo": True,
+                        },
+                    )
+                    return
+
+        if approval.approval_id in self._notified_approvals:
+            return
+        self._notified_approvals[approval.approval_id] = None
+        if len(self._notified_approvals) > _APPROVAL_CARD_LIMIT:
+            del self._notified_approvals[next(iter(self._notified_approvals))]
+
         async def send_card(adapter: ChannelAdapter, chat_id: str) -> None:
             if approval.approval_id in self._settled_approvals:
                 return

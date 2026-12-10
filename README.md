@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-17645b.svg?style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Docker-Single%20Container-0f4c45.svg?style=flat-square" alt="Docker Single Container">
   <a href="https://beui.dev/"><img src="https://img.shields.io/badge/WebUI-beUI-14534b.svg?style=flat-square" alt="WebUI: beUI"></a>
-  <img src="https://img.shields.io/badge/IM-6%20Platforms%20%7C%20ACP%20v1-244a42.svg?style=flat-square" alt="6 IM Platforms and ACP v1">
+  <img src="https://img.shields.io/badge/IM-6%20Platforms%20%7C%202API%20%7C%20ACP%20v1-244a42.svg?style=flat-square" alt="6 IM Platforms, 2API and ACP v1">
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
   <a href="#致谢与开源协议">协议</a>
 </p>
 
-**MuseConnect** 是面向个人自托管的单容器网关：复用 `muse-cli` 加密 **Noise-XX WebSocket** 直连 Meta [`muse.ai`](https://muse.ai/)（无需无头浏览器），一站接入 **QQ（OneBot v11）**、**官方 QQ Bot**、**Telegram**、**飞书 / Lark**、**钉钉**、**Discord**、内置 **[beUI](https://beui.dev/) 热更新控制台**与 **ACP v1 IDE**，支持主动消息转发与严格仅走代理防泄漏。
+**MuseConnect** 是面向个人自托管的单容器网关：复用 `muse-cli` 加密 **Noise-XX WebSocket** 直连 Meta [`muse.ai`](https://muse.ai/)（无需无头浏览器），一站接入 **QQ（OneBot v11）**、**官方 QQ Bot**、**Telegram**、**飞书 / Lark**、**钉钉**、**Discord**、**OpenAI / Anthropic 兼容 API（2API）**、内置 **[beUI](https://beui.dev/) 热更新控制台**与 **ACP v1 IDE**，支持自定义多提供方 TTS、处理中插话、YOLO 自动审批、主动消息转发与严格仅走代理防泄漏。
 
 ---
 
@@ -42,11 +42,12 @@
 
 | 模块 | 机制与亮点 |
 | :--- | :--- |
-| **免浏览器直连** | `hatch_sess` Cookie + Noise-XX WSS，单容器仅含 Python 3.11 + FFmpeg；控制台在线校验热更新 Cookie，失效自动告警。 |
-| **6 大 IM 平台** | **QQ OneBot v11**（NapCat/Lagrange）、**官方 QQ Bot**（OpenAPI v2 WS + Ed25519 Webhook）、**Telegram**（`/sync` 菜单、HTML 安全降级、表情审批、论坛话题）、**飞书 / Lark**（免公网域名长连接 + AES Webhook）、**钉钉**（Stream 长连接）、**Discord**（Gateway v10 + SOCKS5/HTTP 代理）。 |
-| **热更新设置与检查更新** | 控制台「系统设置」（`/settings`）持久化到 SQLite，支持 6 平台动态热启停、密钥掩码保护与按区段重置，**无需重启容器**；「关于与更新」（`/about`）内置 GitHub Release 语义版本检查与一键复制升级命令。 |
-| **主动推送与信息查询** | 自动监听主对话与已绑定子对话，流式草稿游标保护不漏发；`/push here` 一键订阅任意私聊/群/话题，支持主动下发与 `/info` 多维查询（账号、任务、目标、邮件、连接器、动态、搜索）。 |
-| **ACP v1 与仅走代理** | 完整对齐 `museai-acp`（10 个本地沙箱工具、Diff 审批、后台 Shell、MCP 桥接、240k 压缩），支持本机与 `--remote` 远程桥接 Docker；统一 `ProxyManager` 强制 `trust_env=False`，开启 `PROXY_ONLY` 缺代理即拦截绝不直连。 |
+| **免浏览器直连** | `hatch_sess` Cookie + Noise-XX WSS（支持多片 Noise 分帧与原生图文/大文件分片上传），单容器仅含 Python 3.11 + FFmpeg；控制台在线校验热更新 Cookie，失效自动告警。 |
+| **6 大 IM 平台** | **QQ OneBot v11**（NapCat/Lagrange，图文文件/纯文本排版）、**官方 QQ Bot**（OpenAPI v2 WS + Ed25519 Webhook）、**Telegram**（`/sync` 菜单、HTML 安全降级、表情审批、论坛话题）、**飞书 / Lark**（长连接 + AES Webhook）、**钉钉**（Stream 长连接、双向图文文件、@引用、占位撤回、多条回复拆分）、**Discord**（Gateway v10 + SOCKS5/HTTP 代理）。 |
+| **OpenAI / Anthropic 2API** | 提供 `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/files`、`/v1/conversations`，可直接接入 **Claude Code**、Codex CLI、Cherry Studio；支持旁支对话隔离（`muse-side` / `muse-main` / `muse-ephemeral`）、`conversation_id` 持久化复用、大文本文件上传引用、工具调用 Schema 校验、限速与退避重试（详见 [docs/API.md](./docs/API.md)）。 |
+| **多模态与自定义 TTS** | 支持全端双向图片/文件上传与云端工作区直传；OpenAI 兼容 STT；可扩展多提供方 TTS（免费 `edge`、**Cartesia Sonic**、**OpenAI 兼容**、**ElevenLabs**、**通用自定义 HTTP 模板**），控制台支持在线试听测试。 |
+| **插话、YOLO 审批与主动推送** | 回复期间可直接发送下一句（`MUSE_INTERJECT_ENABLED`，IM 与 Web 对话台均支持）；可选 **YOLO 模式**（`MUSE_YOLO_MODE` / `/yolo on`）自动批准 Muse 文件上传与操作审批；自动监听主对话与子对话转发延迟回复，支持 `/push here` 订阅与 `/info` 多维查询。 |
+| **热更新控制台、ACP 与代理** | 控制台「系统设置」（`/settings`）持久化到 SQLite，支持 6 平台、语音、2API、Muse 与 ACP 全量免重启热更新；完整对齐 `museai-acp`（10 个本地沙箱工具、MCP 桥接、远程 Docker 桥接）；统一 `ProxyManager` 强制 `trust_env=False`，`PROXY_ONLY` 缺代理即拦截绝不直连。 |
 
 <p align="center">
   <img src="./assets/readme/architecture.svg" width="100%" alt="MuseConnect 系统架构图：6 大 IM 与 ACP 入口、单容器动态热配置路由与 ProxyManager 边界、外部上游服务">
@@ -86,19 +87,38 @@ uv sync && uv run muse-connect run --mock --host 127.0.0.1 --port 8080
 - **官方 QQ Bot**：填入 `QQ_BOT_APP_ID` 与 `QQ_BOT_CLIENT_SECRET`，支持 `websocket` 或 `webhook`（回调路径 `/webhooks/qq-bot`，自动完成 Ed25519 验签与 `op=13` 校验）。
 - **Telegram**：填入 `TELEGRAM_BOT_TOKEN`（长轮询），自动同步分作用域命令菜单，支持表情审批与论坛话题隔离。
 - **飞书 / Lark**：填入 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET`，默认 `long_connection` 免公网域名直连；也支持 `webhook`（`/webhooks/feishu`，支持 AES-256-CBC 解密）与 `FEISHU_DOMAIN=lark`。
-- **钉钉**：填入 `DINGTALK_CLIENT_ID` 与 `DINGTALK_CLIENT_SECRET`（及可选 `DINGTALK_ROBOT_CODE`），使用官方 Stream 长连接免公网域名。
+- **钉钉**：填入 `DINGTALK_CLIENT_ID` 与 `DINGTALK_CLIENT_SECRET`（及可选 `DINGTALK_ROBOT_CODE`），使用官方 Stream 长连接免公网域名；支持双向图片/文件、@引用、多条回复拆分与思考占位撤回（后台需开通 `qyapi_robot_sendmsg` 与 `qyapi_base`，钉盘回调需 `Storage.DownloadInfo.Read`）。
 - **Discord**：填入 `DISCORD_BOT_TOKEN`，支持 DM/频道 `@`、附件与代理（开启 SOCKS5/HTTP 代理即可稳定直连）。
+
+</details>
+
+<details>
+<summary><b>OpenAI / Anthropic 兼容 API（2API：Claude Code / Codex CLI / Cherry Studio）</b></summary>
+
+在控制台 **系统设置 → API 兼容** 生成并保存密钥（或配置 `.env` 的 `API_KEYS`），在 **API 接入（`/api-access`）** 查看一键复制示例与旁支会话列表：
+
+```bash
+# Claude Code 示例（默认旁支隔离，后台小模型走临时旁支用后即删）
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN="sk-muse-你的密钥"
+export ANTHROPIC_MODEL=muse-side
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=muse-ephemeral
+claude
+```
+
+- **会话模式**：`muse-side`（按逻辑会话复用独立旁支，不污染主对话）、`muse-main`（共享主对话）、`muse-ephemeral`（单次临时旁支，用后自动回收）；支持请求体 `conversation_id` 与 `/v1/conversations` 持久复用同一上游对话。
+- **文件上传与工具调用**：支持 `/v1/files`（`.txt`/`.md`/`.json`，UTF-8）、`muse_files` 与 Multipart 上传大段提示词；支持 `tools` / `tool_choice` / `parallel_tool_calls` 与 JSON Schema 校验及流式工具调用。完整接口文档见 [docs/API.md](./docs/API.md)。
 
 </details>
 
 <details>
 <summary><b>主动推送与主动发送（/push）</b></summary>
 
-在任意已接入 IM 的私聊、群聊或 Telegram/飞书话题发送 **`/push here`** 即可一键订阅 Muse 主动消息；也可在控制台 **主动推送（`/push`）** 页面开关 6 平台渠道、切换 `all_unhandled` / `proactive_only` 或直接主动下发通知。
+在任意已接入 IM 的私聊、群聊或 Telegram/飞书话题发送 **`/push here`** 即可一键订阅 Muse 主动消息；也可在控制台 **主动推送（`/push`）** 页面开关 6 平台渠道、切换 `all_unhandled` / `proactive_only` 或直接主动下发通知。默认涵盖全部 6 大平台（仅向已启用且在线的频道发送），确保 Muse 延迟完成的长任务或文件回复能够回传到原聊天。
 
 ```dotenv
 PROACTIVE_PUSH_ENABLED=true
-PROACTIVE_PUSH_TARGETS=qq,telegram,feishu
+PROACTIVE_PUSH_TARGETS=qq,qq_bot,telegram,feishu,dingtalk,discord
 PROACTIVE_PUSH_ROUTES=qq:group:999888,telegram:group:-100123:topic:42
 PROACTIVE_FORWARD_MODE=all_unhandled
 ```
@@ -119,9 +139,9 @@ uv run muse-connect print-codeg-config --remote http://127.0.0.1:8080 # Codeg �
 </details>
 
 <details>
-<summary><b>出站代理（仅走代理）与语音（STT / TTS）</b></summary>
+<summary><b>出站代理（仅走代理）、语音（STT / 多提供方 TTS）与 YOLO 模式</b></summary>
 
-在控制台 **网络代理（`/proxy`）** 与 **系统设置 → 语音与多模态** 可在线配置并热生效：
+在控制台 **网络代理（`/proxy`）** 与 **系统设置 → 语音与多模态 / Muse 行为** 可在线配置、试听并热生效：
 
 ```dotenv
 PROXY_ENABLED=true
@@ -130,7 +150,10 @@ HTTPS_PROXY=http://host.docker.internal:7890
 NO_PROXY=localhost,127.0.0.1,::1,host.docker.internal
 STT_API_BASE_URL=https://api.openai.com/v1
 STT_API_KEY=你的STT密钥
+TTS_PROVIDER=edge                              # 可选：edge | cartesia | openai | elevenlabs | custom
 TTS_DEFAULT_MODE=auto
+MUSE_INTERJECT_ENABLED=true                    # 回复期间直接发送下一句（插话）
+MUSE_YOLO_MODE=false                           # true 自动批准 Muse 文件上传与操作审批
 ```
 
 </details>
@@ -140,11 +163,11 @@ TTS_DEFAULT_MODE=auto
 
 | 分类 | 命令 | 说明 |
 | :--- | :--- | :--- |
-| **会话** | `/help` · `/new [标题]` · `/voice [auto\|on\|off]` | 帮助、新建独立侧边对话、切换语音回复策略 |
+| **会话** | `/help` · `/new [标题]` · `/voice [auto\|on\|off]` · `/pick <序号>` | 帮助、新建独立侧边对话、切换语音模式、选择 Muse 快捷选项 |
 | **切换（管理员私聊）** | `/main` · `/chats` · `/thread <序号或ID>` | 主对话与历史侧边对话切换（Telegram 带快捷按钮） |
 | **信息查询** | `/info [session\|files\|muse\|tasks\|goals\|mail\|connectors\|activity\|search 词]` | 会话/文件（通用）与账号/任务/目标/邮件/动态（管理员私聊） |
 | **主动推送（管理员）** | `/push [status\|on\|off\|here\|unbind\|mode all\|proactive\|test]` | 查看/启停转发、订阅当前聊天或话题、发送测试推送 |
-| **运维与审批（管理员）** | `/status` · `/proxy [only on\|off]` · `/sync` · `/approve <ID> <yes\|no>` | 运行状态、远程代理切换、同步 Telegram 菜单、人工审批 |
+| **运维与审批（管理员）** | `/status` · `/proxy [only on\|off]` · `/sync` · `/approve <ID> <yes\|no>` · `/yolo [on\|off\|status]` | 运行状态、远程代理切换、同步 Telegram 菜单、人工审批与 YOLO 自动审批开关 |
 
 </details>
 

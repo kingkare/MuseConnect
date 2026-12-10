@@ -281,6 +281,7 @@ def build_runtime(settings: Settings) -> FastAPI:
         proxy_manager=proxy_manager,
         started_at=started_at,
         push_manager=push_manager,
+        settings_manager=settings_manager,
     )
     watcher = MuseWatcher(
         cast(MuseClient, _WatcherGateway(router)),
@@ -293,7 +294,9 @@ def build_runtime(settings: Settings) -> FastAPI:
         should_watch_bound_sessions=lambda: push_manager.config.watch_bound_sessions,
         on_bound_session_message=router.handle_bound_session_message,
         is_push_enabled=lambda: push_manager.config.enabled,
+        is_yolo_enabled=lambda: settings.muse_yolo_mode,
     )
+    router.wake_watcher = getattr(watcher, "wake", None)
     context = AppContext(
         settings,
         store,
