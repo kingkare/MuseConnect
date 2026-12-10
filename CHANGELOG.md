@@ -4,6 +4,31 @@
 
 ---
 
+## [0.6.0] - 2026-12-10
+
+### 新增功能（Added）
+- **OpenAI / Anthropic 兼容 API（2API）与旁支对话隔离**：
+  - 新增标准 `/v1/*` 兼容接口，可直接将 MuseConnect 接入 **Claude Code**、Codex CLI、Cherry Studio 及 OpenAI / Anthropic 官方 SDK：
+    - `GET /v1/models`、`GET /v1/models/{id}`
+    - `POST /v1/chat/completions`（OpenAI Chat Completions，支持流式、图片与工具调用）
+    - `POST /v1/messages`、`POST /v1/messages/count_tokens`（Anthropic Messages，支持流式、图片与工具调用）
+    - `POST /v1/responses`（OpenAI Responses API，兼容 Codex CLI）
+  - **旁支对话隔离与多模式切换**：内置 `muse`（默认模式）、`muse-side`（按会话复用独立旁支，不污染主对话）、`muse-main`（写入主对话，与 IM / 网页共享）、`muse-ephemeral`（单次临时旁支，回复后自动回收，断线也会清理）；支持通过请求头 `X-Muse-Mode` 覆盖模式、`X-Muse-Session` 固定到已有旁支；多轮对话自动增量转发，历史改写/回退自动新开旁支重放；Claude Code 后台小模型（名称含 `haiku`）自动走临时模式。
+  - **工具调用模拟**：复用 ACP `<muse_tool>` 文本协议将客户端声明的工具转为原生 `tool_use` / `tool_calls` / `function_call`，供 Claude Code 等客户端执行本地工具。
+  - **独立鉴权与控制台管理**：支持热更新独立 `API_KEYS`（兼容 `Authorization: Bearer` 与 `x-api-key`）及 `/api/compat/*` 管理接口；控制台新增 **「系统设置 → API 兼容」**（一键生成/复制/清除密钥、默认模式、工具开关、空闲旁支清理）与 **「API 接入」**（`/api-access`，含 Claude Code / OpenAI / curl 示例与 API 旁支管理），并附使用文档 `docs/API.md`。
+- **全渠道与 Web 对话台「插话」（处理中直接发送下一句）**：
+  - 新增 `MuseClient.interject()` 与在途轮次合并机制：Muse 回复期间收到同一聊天的后续消息（含语音转写、附件、引用）不再等待会话锁/发送锁，而是直接通过 `chat.stream` 立即送达 Muse 并并入当前轮次返回合并回复，同时防重复推送。
+  - 新增热更新开关 `MUSE_INTERJECT_ENABLED`（默认 `true`，位于 **系统设置 → Muse 行为 → 允许插话**）；Web 对话台解锁回复期间的输入框与附件上传，支持连续发送与单条失败草稿恢复。
+
+### 修复与优化（Fixed & Improved）
+- **钉钉渠道全面修复（修复 #3）**：
+  - **多条回复与网页一致**：新增 `ChannelAdapter.split_assistant_messages`（钉钉启用），单轮产生的多条已完成助手消息与说明气泡按顺序逐条发送（含各自附件、跳过流式草稿）。
+  - **双向图片与文件收发**：出站实现媒体上传（`oapi.dingtalk.com/media/upload`）并通过 OpenAPI 发送 `sampleImageMsg` / `sampleFile` / `sampleAudio`（无封面视频降级为文件），失败给出明确中文原因；入站完善 `picture` / `file` / `audio` / `video` / `richText` 解析与魔数 MIME 嗅探，下载失败不再静默丢弃，会在消息中附带中文原因与权限提示。
+  - **@引用（文字、图片、文件）**：解析钉钉引用回调变体，传递被引用正文并自动下载被引用图片/文件附件交给 Muse，配合 200 条 / 24 小时同会话隔离缓存兜底。
+  - **思考占位不留双消息**：`send_progress` 通过 OpenAPI 发送占位并在回复前自动撤回（单聊 `otoMessages/batchRecall` / 群聊 `groupMessages/recall`），缺权限自动降级不发占位，支持限流重试。
+
+---
+
 ## [0.5.4] - 2026-12-10
 
 ### 新增与优化（Added & Improved）
