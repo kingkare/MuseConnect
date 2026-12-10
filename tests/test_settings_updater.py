@@ -150,6 +150,7 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "reply_timeout_sec": 240.0,
             "reply_quiet_sec": 1.5,
             "media_quiet_sec": 15.0,
+            "interject_enabled": True,
         },
         "acp": {
             "enabled": True,
@@ -308,11 +309,11 @@ async def test_settings_persists_validated_changes_and_notifies_each_listener(
     payload = {
         "channels": {"discord": {"enabled": True, "bot_token": "fixture-new-token"}},
         "voice": {"tts_default_mode": "on"},
-        "muse": {"watch_interval_sec": 2.5},
+        "muse": {"watch_interval_sec": 2.5, "interject_enabled": False},
         "update": {"repo": "owner-2/Repo_name.v2"},
     }
     view, changed = await manager.update(store, payload)
-    assert changed == ["discord", "update", "voice"]
+    assert changed == ["discord", "muse", "update", "voice"]
     assert settings.discord_enabled and settings.tts_default_mode is VoiceMode.ON
     assert "RuntimeError" in caplog.text and "fixture-sensitive-message" not in caplog.text
     assert len(calls) == 1
@@ -321,6 +322,7 @@ async def test_settings_persists_validated_changes_and_notifies_each_listener(
     assert json.loads(saved) == {
         "discord_enabled": True,
         "discord_bot_token": "fixture-new-token",
+        "muse_interject_enabled": False,
         "tts_default_mode": "on",
         "update_check_repo": "owner-2/Repo_name.v2",
     }
@@ -335,6 +337,7 @@ async def test_settings_persists_validated_changes_and_notifies_each_listener(
         await reopened.close()
     assert fresh_settings.discord_bot_token == "fixture-new-token"
     assert fresh_settings.tts_default_mode is VoiceMode.ON
+    assert fresh_settings.muse_interject_enabled is False
 
 
 async def test_settings_reset_restores_startup_values_by_section_and_globally(
@@ -400,6 +403,7 @@ async def test_settings_reset_restores_startup_values_by_section_and_globally(
         ("muse", "reply_timeout_sec", 901),
         ("muse", "reply_quiet_sec", 0.1),
         ("muse", "media_quiet_sec", 121),
+        ("muse", "interject_enabled", "false"),
         ("acp", "default_mode", "remote"),
         ("acp", "approval_mode", "yes"),
         ("acp", "compact_threshold_chars", 19999),

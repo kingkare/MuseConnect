@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -55,6 +56,7 @@ from muse_connect.muse.base import (
     MuseError,
     MuseGatewayError,
     ProgressCallback,
+    interjection_origin,
 )
 from muse_connect.muse.media import (
     _MAX_UPLOAD_FILE_BYTES,
@@ -84,6 +86,7 @@ _PROXY_ENV = tuple(
 _NO_PROXY_ENV = ("no_proxy", "NO_PROXY")
 _POLL_INTERVAL = 0.5
 _PAGE_SIZE = 50
+_MAX_INTERJECTION_EXTENSION_SEC = 240.0
 _NOISE_MAX_CHUNK = 65489
 _NOISE_MAX_CHUNKS = 256
 _NOISE_MAX_ASSEMBLY = 0x1000000  # 16 MiB
@@ -250,10 +253,14 @@ def _seq(event: dict[str, Any]) -> int:
     return _int(event.get("seq"))
 
 
+def _message_id(event: dict[str, Any]) -> str:
+    return _text(sdk_cli.fmt_event(event)["message_id"])
+
+
 def _media_key(
     gw: sdk.Gateway, event: dict[str, Any], session_id: str | None
 ) -> tuple[str, str | None, int, str]:
-    return gw.vm_id, session_id, _seq(event), _text(sdk_cli.fmt_event(event)["message_id"])
+    return gw.vm_id, session_id, _seq(event), _message_id(event)
 
 
 def _time_ms(value: Any) -> datetime | None:
@@ -345,6 +352,42 @@ def _commentary(event: dict[str, Any]) -> bool:
     )
 
 
+@dataclass
+class _SentPrompt:
+    text: str
+    has_attachments: bool
+    after_seq: int
+    echo_seq: int = 0
+
+    def matches(self, event: dict[str, Any], text: str) -> bool:
+        return text == self.text or (
+            self.has_attachments
+            and (
+                _UPLOAD_PLACEHOLDER_RE.sub("", text).strip() == self.text
+                or (not self.text and bool(attachment_resources(event)))
+            )
+        )
+
+
+@dataclass
+class _ActiveTurn:
+    origin: str | None
+    prompts: list[_SentPrompt]
+    timeout: float
+    deadline: float
+    hard_deadline: float
+    pending: int = 0
+    accepting: bool = True
+    # For a quoted response or presentation, remember the sequence of its root prompt.
+    own_message_ids: dict[str, int] = field(default_factory=dict)
+
+    def is_open(self, now: float) -> bool:
+        return self.accepting and now < self.deadline
+
+    def extend(self, now: float) -> None:
+        self.deadline = min(self.hard_deadline, max(self.deadline, now + self.timeout))
+
+
 def _history_page(
     gw: sdk.Gateway,
     session_id: str | None,
@@ -425,6 +468,7 @@ class MuseGateway(MuseClient):
         self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._lock = asyncio.Lock()
         self._send_locks: WeakValueDictionary[str | None, asyncio.Lock] = WeakValueDictionary()
+        self._turns: dict[str | None, _ActiveTurn] = {}
         self._gateway: sdk.Gateway | None = None
         self._gateway_proxy: str | None = None
         self._status = GatewayStatus(
@@ -761,7 +805,7 @@ class MuseGateway(MuseClient):
             return None
         return MuseMessage(
             seq=_seq(event),
-            message_id=_text(sdk_cli.fmt_event(event)["message_id"]),
+            message_id=_message_id(event),
             session_id=session_id,
             role=role,
             text=text,
@@ -814,82 +858,186 @@ class MuseGateway(MuseClient):
             lock = self._send_locks[session_id] = asyncio.Lock()
         async with lock:
             items = await prepare_outbound_items(self, text, attachments)
-            prompt = next(
-                (str(item.get("text") or "") for item in items if item.get("type") == "text"),
-                "",
+            prompt = await self._send_prompt(session_id, items)
+            assert prompt is not None  # A normal send has no turn to expire.
+            timeout = self.settings.muse_reply_timeout_sec
+            deadline = asyncio.get_running_loop().time() + timeout
+            turn = _ActiveTurn(
+                interjection_origin.get(),
+                [prompt],
+                timeout,
+                deadline,
+                deadline + min(timeout, _MAX_INTERJECTION_EXTENSION_SEC),
             )
-            has_attachments = any(item.get("type") != "text" for item in items)
+            self._turns[session_id] = turn
+            try:
+                return await self._wait_for_reply(session_id, turn, on_progress)
+            finally:
+                turn.accepting = False
+                del self._turns[session_id]
 
-            def send(gw: sdk.Gateway) -> int:
-                events, _ = _history_page(gw, session_id, 1)
-                body = {"items": items, "node_id": self._node_id, "capabilities": {}}
-                if session_id is not None:
-                    body["session_id"] = session_id
-                gw._open("chat.stream", body=body)
-                return max(map(_seq, events), default=0)
+    async def _send_prompt(
+        self,
+        session_id: str | None,
+        items: list[dict[str, Any]],
+        turn: _ActiveTurn | None = None,
+    ) -> _SentPrompt | None:
+        loop = asyncio.get_running_loop()
 
-            baseline = await self._rpc("发送消息", send)
-            return await self._wait_for_reply(
-                session_id,
+        def send(gw: sdk.Gateway) -> int | None:
+            # Snapshot immediately before writing so identical follow-ups can't match old echoes.
+            timeout = None
+            if turn is not None:
+                now = loop.time()
+                if not turn.is_open(now):
+                    return None
+                timeout = min(turn.deadline - now, 10.0)
+            events, _ = _history_page(gw, session_id, 1, timeout=timeout)
+            if turn is not None and not turn.is_open(loop.time()):
+                return None
+            body = {"items": items, "node_id": self._node_id, "capabilities": {}}
+            if session_id is not None:
+                body["session_id"] = session_id
+            gw._open("chat.stream", body=body)
+            return max(map(_seq, events), default=0)
+
+        async def dispatch() -> _SentPrompt | None:
+            if turn is not None and not turn.is_open(loop.time()):
+                return None
+            baseline = await asyncio.to_thread(self._on_gateway, "发送消息", send)
+            if baseline is None:
+                return None
+            text = next((_text(item.get("text")) for item in items if item.get("type") == "text"), "")
+            prompt = _SentPrompt(
+                _EXCESS_BLANK_LINES_RE.sub("\n\n", strip_muse_placeholders(text)).strip(),
+                any(item.get("type") != "text" for item in items),
                 baseline,
-                prompt,
-                on_progress,
-                has_attachments=has_attachments,
             )
+            if turn is not None:
+                if not turn.accepting:
+                    # The write went out. Retrying as a new turn could send it twice.
+                    raise MuseGatewayError("Muse 插话等待超时，请查看会话。")
+                turn.prompts.append(prompt)
+                turn.extend(loop.time())
+            return prompt
+
+        # Publish the prompt before another history read can acquire the SDK transport.
+        return await self._serialized(dispatch)
+
+    async def interject(
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        attachments: list[Attachment] | None = None,
+    ) -> bool:
+        session_id = session_id or None
+        loop = asyncio.get_running_loop()
+        turn = self._turns.get(session_id)
+        now = loop.time()
+        if (
+            turn is None
+            or turn.origin != interjection_origin.get()
+            or not turn.is_open(now)
+        ):
+            return False
+
+        # Reserve before the first await, including media preparation, so a quiet turn
+        # doesn't close while the follow-up is waiting for the (serial) SDK transport.
+        turn.pending += 1
+        turn.extend(now)
+
+        async def submit() -> bool:
+            try:
+                items = await prepare_outbound_items(self, text, attachments)
+                return await self._send_prompt(session_id, items, turn) is not None
+            finally:
+                turn.pending -= 1
+
+        # A cancelled follow-up request must still register a write that reaches Muse.
+        task = asyncio.create_task(submit())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+            raise
 
     async def _wait_for_reply(
         self,
         session_id: str | None,
-        baseline: int,
-        prompt: str,
+        turn: _ActiveTurn,
         on_progress: ProgressCallback | None,
-        *,
-        has_attachments: bool = False,
     ) -> MuseReply:
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.settings.muse_reply_timeout_sec
+        baseline = turn.prompts[0].after_seq
+        seen_through = baseline
         last_text = last_activity = loop.time()
         progress: list[str] = []
         found: dict[int, dict[str, Any]] = {}
-        own_message_ids: set[str] = set()
+        latest_assistant_seq: dict[str, int] = {}
         settled = False
+        own_message_ids = turn.own_message_ids
 
-        def read(gw: sdk.Gateway) -> tuple[list[dict[str, Any]], bool]:
-            remaining = deadline - loop.time()
+        def read(gw: sdk.Gateway, before: int | None) -> tuple[list[dict[str, Any]], bool]:
+            remaining = turn.deadline - loop.time()
             if remaining <= 0:
                 raise TimeoutError
-            return _history_page(gw, session_id, _PAGE_SIZE, timeout=min(remaining, 10.0))
+            return _history_page(
+                gw, session_id, _PAGE_SIZE, before_seq=before, timeout=min(remaining, 10.0)
+            )
 
-        while loop.time() < deadline:
+        async def read_recent(after: int) -> list[dict[str, Any]]:
+            # A burst of events between polls can push an echo off the latest page.
+            pages = []
+            before = None
+            while True:
+                page, more = await self._rpc("读取回复", lambda gw, bound=before: read(gw, bound))
+                pages.append(page)
+                oldest = _seq(page[0]) if page else 0
+                if not more or oldest <= after or (before is not None and oldest >= before):
+                    return [event for page in reversed(pages) for event in page]
+                before = oldest
+
+        def in_latest_reply(event: dict[str, Any], after_seq: int) -> bool:
+            if not after_seq:
+                return True
+            seq = _seq(event)
+            if seq <= after_seq:
+                return False
+            target, _ = sdk_cli.reply_relation(event, _object(event.get("payload")))
+            mid = _message_id(event)
+            return own_message_ids.get(_text(target) or mid, seq) >= after_seq
+
+        while loop.time() < turn.deadline:
             try:
-                async with asyncio.timeout_at(deadline):
-                    events, _ = await self._rpc("读取回复", read)
+                async with asyncio.timeout_at(turn.deadline):
+                    events = await read_recent(seen_through)
             except TimeoutError:
-                break
+                continue  # An interjection can extend the deadline during this read.
             except MuseGatewayError as exc:
                 if isinstance(exc.__cause__, ProxyRequiredError):
                     raise
-                await asyncio.sleep(min(_POLL_INTERVAL, max(0.0, deadline - loop.time())))
+                await asyncio.sleep(min(_POLL_INTERVAL, max(0.0, turn.deadline - loop.time())))
                 continue
 
+            if events:
+                seen_through = max(seen_through, _seq(events[-1]))
             for event in events:
                 seq = _seq(event)
                 if seq <= baseline or found.get(seq) == event:
                     continue
                 payload = _object(event.get("payload"))
                 role, text = _role(event), _event_text(event)
-                mid = _text(sdk_cli.fmt_event(event)["message_id"])
-                if role == "user" and mid and (
-                    text == prompt.strip()
-                    or (
-                        has_attachments
-                        and (
-                            bool(attachment_resources(event))
-                            or _UPLOAD_PLACEHOLDER_RE.sub("", text).strip() == prompt.strip()
-                        )
-                    )
-                ):
-                    own_message_ids.add(mid)
+                mid = _message_id(event)
+                if role == "user" and mid and mid not in own_message_ids:
+                    for prompt in turn.prompts:
+                        if (
+                            not prompt.echo_seq
+                            and seq > prompt.after_seq
+                            and prompt.matches(event, text)
+                        ):
+                            prompt.echo_seq = own_message_ids[mid] = seq
+                            break
                 if role != "assistant":
                     continue
                 target, push = sdk_cli.reply_relation(event, payload)
@@ -897,10 +1045,14 @@ class MuseGateway(MuseClient):
                     continue
                 if not text and not attachment_resources(event) and not _extract_choices(event):
                     continue
-                if mid:
-                    own_message_ids.add(mid)
                 previous = found.get(seq)
                 found[seq] = event
+                if mid:
+                    own_message_ids[mid] = own_message_ids.get(
+                        _text(target), own_message_ids.get(mid, seq)
+                    )
+                    if event.get("event_name") == "message.assistant":
+                        latest_assistant_seq[mid] = max(seq, latest_assistant_seq.get(mid, 0))
                 last_activity = loop.time()
                 if event.get("event_name") == "message.assistant":
                     last_text = last_activity
@@ -910,14 +1062,26 @@ class MuseGateway(MuseClient):
                         progress.append(text)
                     if on_progress is not None:
                         try:
-                            async with asyncio.timeout_at(deadline):
+                            async with asyncio.timeout_at(turn.deadline):
                                 await on_progress(text)
                         except TimeoutError:
                             break
 
             now = loop.time()
-            has_final = any(not _commentary(event) for event in found.values())
-            has_open_draft = any(_streaming_draft(event) for event in found.values())
+            # chat.stream only submits a write. We rely on ordered history echoes and
+            # a new completion after the follow-up, not on stream IDs or old drafts.
+            echoes = [prompt.echo_seq for prompt in turn.prompts[1:]]
+            after_interjection = max(echoes, default=0)
+            has_final = all(echoes) and any(
+                not _commentary(event) and in_latest_reply(event, after_interjection)
+                for event in found.values()
+            )
+            has_open_draft = any(
+                _streaming_draft(event)
+                and in_latest_reply(event, after_interjection)
+                and latest_assistant_seq.get(_message_id(event), seq) == seq
+                for seq, event in found.items()
+            )
             has_media_event = any(
                 event.get("event_name") == "delta.presentation" or bool(attachment_resources(event))
                 for event in found.values()
@@ -926,21 +1090,27 @@ class MuseGateway(MuseClient):
                 not has_media_event or now - last_activity >= self.settings.muse_media_quiet_sec
             )
             if (
-                has_final
+                not turn.pending
+                and has_final
                 and not has_open_draft
                 and now - last_text >= self.settings.muse_reply_quiet_sec
                 and media_ready
             ):
                 settled = True
                 break
-            await asyncio.sleep(min(_POLL_INTERVAL, max(0.0, deadline - now)))
+            await asyncio.sleep(min(_POLL_INTERVAL, max(0.0, turn.deadline - now)))
 
-        messages = []
-        for _, event in sorted(found.items()):
-            if (
-                not _commentary(event)
-                and (message := await self._message(event, session_id)) is not None
-            ):
+        # Stop accepting synchronously, before materializing any attachments.
+        turn.accepting = False
+        messages, commentary_messages = [], []
+        for seq, event in sorted(found.items()):
+            if _commentary(event):
+                mid = _message_id(event)
+                if not _explicit_commentary(event) or latest_assistant_seq.get(mid, seq) != seq:
+                    continue
+                if (message := await self._message(event, session_id)) is not None:
+                    commentary_messages.append(message)
+            elif (message := await self._message(event, session_id)) is not None:
                 messages.append(message)
         if settled and not messages:
             raise MuseGatewayError("Muse 返回了附件，但下载失败。")
@@ -954,6 +1124,7 @@ class MuseGateway(MuseClient):
             attachments=list(unique_files.values()),
             choices=[choice for msg in messages for choice in msg.choices],
             commentaries=progress,
+            commentary_messages=commentary_messages,
             # The router uses this as a dedup key. Neither the previous turn's
             # baseline nor a draft that may complete later belongs to this reply.
             last_seq=max((msg.seq for msg in messages), default=0),

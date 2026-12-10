@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -184,9 +185,14 @@ def test_models_list_is_a_superset_and_missing_v1_is_json(runtime: Harness) -> N
 
 
 @pytest.mark.parametrize("path", [_CHAT, _MESSAGES, _RESPONSES])
-def test_nonstream_reply_and_headers(runtime: Harness, path: str) -> None:
+def test_nonstream_reply_and_headers(
+    runtime: Harness, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    interject = AsyncMock()
+    monkeypatch.setattr(runtime.context.muse, "interject", interject)
     response = runtime.client.post(path, json=_body(path, model="client-model-variant"))
     assert response.status_code == 200, response.text
+    interject.assert_not_awaited()
     body = response.json()
     assert body["model"] == "client-model-variant"
     if path == _CHAT:

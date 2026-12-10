@@ -659,6 +659,46 @@ async def test_long_reply_falls_back_to_chunks_with_media_grouped_once(
     assert all(item.reply_to_message_id == "inbound" for item in harness.qq.sent)
 
 
+@pytest.mark.parametrize("edit_success", [True, False])
+async def test_split_reply_reuses_or_removes_the_placeholder_then_sends_each_bubble(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch, edit_success: bool
+) -> None:
+    harness.qq.split_assistant_messages = True
+    harness.qq.edit_success = edit_success
+    image = Attachment(kind=AttachmentKind.IMAGE, filename="图.png")
+    document = Attachment(kind=AttachmentKind.FILE, filename="引用.pdf")
+    commentary = MuseMessage(seq=13, text="过程说明", is_commentary=True)
+    answer = MuseMessage(seq=14, text="甲" * 3000, attachments=[image])
+    file_bubble = MuseMessage(seq=15, attachments=[document])
+    final = MuseMessage(seq=16, text="结论")
+    send = AsyncMock(
+        return_value=MuseReply(
+            text=f"{answer.text}\n\n{final.text}",
+            messages=[answer, file_bubble, final],
+            commentary_messages=[commentary],
+            commentaries=["流式临时稿", commentary.text],
+            attachments=[image, document],
+            last_seq=16,
+        )
+    )
+    monkeypatch.setattr(harness.muse, "send_message", send)
+
+    await harness.router.handle_inbound(inbound("拆分回复"))
+
+    assert len(harness.qq.progress) == 1
+    assert [item[2] for item in harness.qq.edits] == ["过程说明"]
+    assert harness.qq.deleted == ([] if edit_success else [("10", "progress")])
+    prefix = [] if edit_success else [("过程说明", [])]
+    assert [(item.text, item.attachments) for item in harness.qq.sent] == [
+        *prefix,
+        ("甲" * 2800, [image]),
+        ("甲" * 200, []),
+        ("", [document]),
+        ("结论", []),
+    ]
+    assert all(item.reply_to_message_id == "inbound" for item in harness.qq.sent)
+
+
 async def test_push_respects_targets_but_approvals_and_auth_alert_all_online_admins(
     harness: Harness,
 ) -> None:

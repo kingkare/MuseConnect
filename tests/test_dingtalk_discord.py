@@ -28,6 +28,10 @@ _DC_TOKEN = "unit-discord-bot-token"
 _WEBHOOK = "https://oapi.dingtalk.com/robot/sendBySession?session=unit-session-secret"
 _PROXY = "http://unit-user:unit-proxy-secret@proxy.example:8080"
 _TIMEOUT = 5
+_PNG = b"\x89PNG\r\n\x1a\nfixture"
+_PDF = b"%PDF-1.7 fixture"
+_MP4 = b"\x00\x00\x00\x18ftypmp42 fixture"
+_SIGNED_MEDIA = "https://files.dingtalk.example/media?signature=unit-dt-download-secret"
 
 
 def _settings(tmp_path, **values):
@@ -306,7 +310,8 @@ async def test_dingtalk_proactive_push_chunking_expiry_and_token_cache(
                 200, json={"accessToken": f"app-token-{tokens}", "expireIn": 3600}
             )
         assert request.headers["x-acs-dingtalk-access-token"] == f"app-token-{tokens}"
-        assert body["robotCode"] == "unit-app" and body["msgKey"] == "sampleMarkdown"
+        assert body["robotCode"] == "unit-app"
+        assert body["msgKey"] in ("sampleMarkdown", "sampleText")
         sends.append((request.url.path, body, json.loads(body["msgParam"])))
         return httpx.Response(200, json={"processQueryKey": f"query-{len(sends)}"})
 
@@ -349,20 +354,24 @@ async def test_dingtalk_proactive_push_chunking_expiry_and_token_cache(
                     kind=AttachmentKind.FILE, filename="report.pdf", url="https://files.example/r"
                 ),
                 Attachment(
-                    kind=AttachmentKind.FILE, filename="draft.pdf", local_path="/private/draft.pdf"
+                    kind=AttachmentKind.FILE,
+                    filename="draft.pdf",
+                    local_path=str(tmp_path / "private" / "draft.pdf"),
                 ),
             ],
         )
         assert await adapter.send(group) == "query-4"
-        path, body, markdown = sends[-1]
+        path, body, markdown = sends[-2]
         assert (
             path.endswith("/robot/groupMessages/send") and body["openConversationId"] == "cid-group"
         )
         assert "report.pdf" in markdown["text"] and "https://files.example/r" in markdown["text"]
-        assert "draft.pdf（未上传）" in markdown["text"] and "/private/" not in markdown["text"]
+        _, failure, failure_param = sends[-1]
+        assert failure["msgKey"] == "sampleText"
+        assert failure_param == {"content": "附件 draft.pdf 发送失败：找不到本地附件"}
         assert tokens == 1
         clock += 1
-        assert await adapter.send(group) == "query-5"
+        assert await adapter.send(group) == "query-6"
         assert tokens == 2
     finally:
         await adapter.stop()
@@ -370,30 +379,47 @@ async def test_dingtalk_proactive_push_chunking_expiry_and_token_cache(
 
 
 @pytest.mark.parametrize(
-    ("msgtype", "fields", "kind", "mime", "filename", "text"),
+    ("msgtype", "fields", "kind", "content", "mime", "filename", "text"),
     [
         (
             "picture",
             {"downloadCode": "media-code"},
             AttachmentKind.IMAGE,
+            _PNG,
             "image/png",
             "image.png",
             "",
         ),
         (
             "file",
-            {"downloadCode": "media-code", "fileName": "..\\report.pdf"},
+            {
+                "downloadCode": "media-code",
+                "fileName": "..\\report.pdf",
+                "fileId": 42,
+                "spaceId": 17,
+            },
             AttachmentKind.FILE,
+            _PDF,
             "application/pdf",
             "report.pdf",
             "",
         ),
         (
             "audio",
-            {"downloadCode": "media-code"},
+            {"downloadCode": "media-code", "duration": 1250},
             AttachmentKind.VOICE,
+            b"OggS fixture",
             "audio/ogg",
             "voice.ogg",
+            "",
+        ),
+        (
+            "video",
+            {"downloadCode": "media-code", "duration": "2000", "videoType": "mp4"},
+            AttachmentKind.VIDEO,
+            _MP4,
+            "video/mp4",
+            "video.mp4",
             "",
         ),
         (
@@ -406,6 +432,7 @@ async def test_dingtalk_proactive_push_chunking_expiry_and_token_cache(
                 ]
             },
             AttachmentKind.IMAGE,
+            _PNG,
             "image/png",
             "image.png",
             "before after",
@@ -419,12 +446,13 @@ async def test_dingtalk_downloads_inbound_media(
     msgtype,
     fields,
     kind,
+    content,
     mime,
     filename,
     text,
 ):
     caplog.set_level(logging.DEBUG)
-    download = "https://files.dingtalk.example/media?signature=unit-dt-download-secret"
+    callback_code = "receiving-robot" if msgtype in ("richText", "video") else None
 
     def http(request):
         if request.url.path.endswith("/oauth2/accessToken"):
@@ -433,13 +461,18 @@ async def test_dingtalk_downloads_inbound_media(
             assert request.method == "POST"
             assert json.loads(request.content) == {
                 "downloadCode": "media-code",
-                "robotCode": "media-robot",
+                "robotCode": callback_code or "media-robot",
             }
             assert request.headers["x-acs-dingtalk-access-token"] == "media-access-token"
-            return httpx.Response(200, json={"downloadUrl": download})
-        assert request.method == "GET" and str(request.url) == download
+            # The official legacy response shows an OSS URL with an http scheme.
+            return httpx.Response(
+                200, json={"downloadUrl": _SIGNED_MEDIA.replace("https://", "http://")}
+            )
+        assert request.method == "GET" and str(request.url) == _SIGNED_MEDIA
         assert "x-acs-dingtalk-access-token" not in request.headers
-        return httpx.Response(200, content=b"fixture media", headers={"Content-Type": mime})
+        return httpx.Response(
+            200, content=content, headers={"Content-Type": "application/octet-stream"}
+        )
 
     requests, clients = mock_http(http)
     settings = _settings(
@@ -453,7 +486,14 @@ async def test_dingtalk_downloads_inbound_media(
     inbound = asyncio.Queue()
     adapter.set_inbound_handler(inbound.put)
     try:
-        await adapter._handle_message(_dt_message(msgtype=msgtype, content=fields, text={}))
+        await adapter._handle_message(
+            _dt_message(
+                msgtype=msgtype,
+                text={},
+                robotCode=callback_code,
+                content=json.dumps(fields) if callback_code else fields,
+            ),
+        )
         message = await _next(inbound)
         (attachment,) = message.attachments
         assert (attachment.kind, attachment.mime_type, attachment.filename) == (
@@ -465,7 +505,10 @@ async def test_dingtalk_downloads_inbound_media(
         assert message.is_voice_input == (kind == AttachmentKind.VOICE)
         path = Path(attachment.local_path)
         assert path.parent == settings.media_dir
-        assert path.read_bytes() == b"fixture media" and attachment.size_bytes == 13
+        assert path.read_bytes() == content and attachment.size_bytes == len(content)
+        assert attachment.source_ref == (str(fields["fileId"]) if "fileId" in fields else None)
+        if "duration" in fields:
+            assert attachment.duration_sec == int(fields["duration"]) / 1000
         assert len(requests) == 3 and [route for route, _ in clients] == [_PROXY, None]
     finally:
         await adapter.stop()
@@ -485,6 +528,946 @@ async def test_dingtalk_callback_dedup_window(tmp_path):
     await adapter._handle_message(_dt_message(msgId="500"))
     await adapter._handle_message(_dt_message(msgId="0"))
     assert seen == [str(index) for index in range(501)] + ["0"]
+
+
+_DT_ACCESS = "unit-dingtalk-access-token"
+
+
+def _dt_token():
+    return httpx.Response(200, json={"accessToken": _DT_ACCESS, "expireIn": 3600})
+
+
+def _dt_webhook():
+    return {
+        "sessionWebhook": _WEBHOOK,
+        "sessionWebhookExpiredTime": int(dingtalk.time() * 1000) + 60_000,
+    }
+
+
+def _local_attachment(folder, name, content, kind, **kwargs):
+    path = folder / name
+    path.write_bytes(content)
+    return Attachment(kind=kind, filename=name, local_path=str(path), **kwargs)
+
+
+class _MediaStream(httpx.AsyncByteStream):
+    def __init__(self, *, interrupted):
+        self.interrupted = interrupted
+
+    async def __aiter__(self):
+        yield b"x" * (64 * 1024)
+        if self.interrupted:
+            raise httpx.ReadError(f"unsafe download error: {_SIGNED_MEDIA}")
+        yield b"y" * 16
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("permission", "企业内机器人发送消息权限"),
+        ("expired", "下载码已失效"),
+        ("signed-url", "HTTP 403"),
+        ("missing-code", "未提供附件下载码"),
+        ("interrupted", "ReadError"),
+        ("oversize", "超过下载大小限制"),
+    ],
+)
+async def test_dingtalk_inbound_media_failure_is_visible_and_redacted(
+    tmp_path,
+    monkeypatch,
+    mock_http,
+    caplog,
+    failure,
+    reason,
+):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setattr(dingtalk, "_MAX_DOWNLOAD_BYTES", 64 * 1024 + 4)
+    unsafe = f"unit-message-content {_SIGNED_MEDIA} {_DT_ACCESS}"
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if request.url.path.endswith("/messageFiles/download"):
+            if failure == "permission":
+                return httpx.Response(
+                    403, json={"code": "Forbidden.AccessDenied", "message": unsafe}
+                )
+            if failure == "expired":
+                return httpx.Response(
+                    400,
+                    json={"code": "invalidParameter.robotCode.downloadCode", "message": unsafe},
+                )
+            return httpx.Response(200, json={"downloadUrl": _SIGNED_MEDIA})
+        assert str(request.url) == _SIGNED_MEDIA
+        if failure == "signed-url":
+            return httpx.Response(403, text=unsafe)
+        return httpx.Response(200, stream=_MediaStream(interrupted=failure == "interrupted"))
+
+    requests, _ = mock_http(http)
+    settings = _settings(tmp_path)
+    adapter = DingTalkAdapter(settings)
+    inbound = asyncio.Queue()
+    adapter.set_inbound_handler(inbound.put)
+    try:
+        await adapter._handle_message(
+            _dt_message(
+                msgtype="audio",
+                text={"content": "unit-message-content"},
+                content={} if failure == "missing-code" else {"downloadCode": "unit-code-secret"},
+            ),
+        )
+        message = await _next(inbound)
+        assert message.text.startswith("unit-message-content\n[附件下载失败：")
+        assert reason in message.text and reason in caplog.text
+        assert not message.attachments and not message.is_voice_input
+        assert not list(settings.media_dir.glob("*"))
+        if failure == "missing-code":
+            assert not requests
+    finally:
+        await adapter.stop()
+    for secret in ("unit-message-content", _DT_ACCESS, _SIGNED_MEDIA, "unit-code-secret"):
+        assert secret not in caplog.text
+    for secret in (_DT_ACCESS, _SIGNED_MEDIA, "unit-code-secret"):
+        assert secret not in message.text
+
+
+@pytest.mark.parametrize("allowed", (True, False))
+async def test_dingtalk_file_callback_with_only_dingtalk_drive_ids(tmp_path, mock_http, allowed):
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if request.method == "POST":
+            assert request.url.path == "/v1.0/storage/spaces/17/dentries/42/downloadInfos/query"
+            assert dict(request.url.params) == {"unionId": "staff-union"}
+            assert request.headers["x-acs-dingtalk-access-token"] == _DT_ACCESS
+            if not allowed:
+                return httpx.Response(403, json={"code": "Forbidden.AccessDenied"})
+            return httpx.Response(
+                200,
+                json={
+                    "protocol": "HEADER_SIGNATURE",
+                    "headerSignatureInfo": {
+                        "resourceUrls": [_SIGNED_MEDIA],
+                        "headers": {"Authorization": "signed-file"},
+                    },
+                },
+            )
+        assert str(request.url) == _SIGNED_MEDIA
+        assert request.headers["Authorization"] == "signed-file"
+        assert "x-acs-dingtalk-access-token" not in request.headers
+        return httpx.Response(200, content=_PDF)
+
+    mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    inbound = asyncio.Queue()
+    adapter.set_inbound_handler(inbound.put)
+    try:
+        await adapter._handle_message(
+            _dt_message(
+                msgtype="file",
+                text={},
+                senderUnionId="staff-union",
+                content=json.dumps({"spaceId": 17, "fileId": 42, "fileName": "资料.pdf"}),
+            ),
+        )
+        message = await _next(inbound)
+        if allowed:
+            (file,) = message.attachments
+            assert file.filename == "资料.pdf" and file.source_ref == "42"
+            assert Path(file.local_path).read_bytes() == _PDF
+        else:
+            assert not message.attachments
+            assert "企业存储文件下载信息读权限" in message.text
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize(
+    ("quote_fields", "expected_id", "expected_sender", "expected_text", "expected_kind"),
+    [
+        (
+            {
+                "text": {
+                    "content": "这个呢？",
+                    "isReplyMsg": True,
+                    "repliedMsg": {
+                        "msgType": "text",
+                        "msgId": "quoted-text",
+                        "senderNick": "原作者",
+                        "content": {"text": "上一条正文"},
+                    },
+                }
+            },
+            "quoted-text",
+            "原作者",
+            "上一条正文",
+            None,
+        ),
+        (
+            {
+                "text": {
+                    "content": "这个呢？",
+                    "isReplyMsg": True,
+                    "repliedMsg": {
+                        "msgType": "picture",
+                        "msgId": "quoted-picture",
+                        "senderNick": "原作者",
+                        "content": json.dumps(
+                            {"pictureDownloadCode": "quote-code", "text": "效果图"}
+                        ),
+                    },
+                }
+            },
+            "quoted-picture",
+            "原作者",
+            "[图片] 效果图",
+            AttachmentKind.IMAGE,
+        ),
+        (
+            {
+                "msgtype": "richText",
+                "text": {},
+                "content": json.dumps(
+                    {
+                        "richText": [{"text": "这个呢？"}],
+                        "isReplyMsg": True,
+                        "originalMsgId": "quoted-file",
+                        "repliedMsg": json.dumps(
+                            {
+                                "msgtype": "file",
+                                "senderId": "author-id",
+                                "content": {"downloadCode": "quote-code", "fileName": "资料.pdf"},
+                            }
+                        ),
+                    }
+                ),
+            },
+            "quoted-file",
+            "author-id",
+            "[文件：资料.pdf]",
+            AttachmentKind.FILE,
+        ),
+        (
+            {
+                "text": {"content": "这个呢？"},
+                "quoteMessage": {
+                    "msgType": "video",
+                    "messageId": "quoted-video",
+                    "senderName": "原作者",
+                    "content": {"downloadCode": "quote-code", "videoType": "mp4"},
+                },
+            },
+            "quoted-video",
+            "原作者",
+            "[视频]",
+            AttachmentKind.VIDEO,
+        ),
+        (
+            {
+                "text": {
+                    "content": "这个呢？",
+                    "repliedMsg": {
+                        "msgType": "richText",
+                        "msgId": "quoted-rich",
+                        "senderNick": "原作者",
+                        "content": {
+                            "richText": [
+                                {"text": "看图"},
+                                {"type": "picture", "downloadCode": "quote-code"},
+                            ]
+                        },
+                    },
+                }
+            },
+            "quoted-rich",
+            "原作者",
+            "看图[图片]",
+            AttachmentKind.IMAGE,
+        ),
+    ],
+)
+async def test_dingtalk_quotes_stream_payloads(
+    tmp_path,
+    mock_http,
+    quote_fields,
+    expected_id,
+    expected_sender,
+    expected_text,
+    expected_kind,
+):
+    contents = {AttachmentKind.IMAGE: _PNG, AttachmentKind.FILE: _PDF, AttachmentKind.VIDEO: _MP4}
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if request.url.path.endswith("/messageFiles/download"):
+            assert json.loads(request.content) == {
+                "robotCode": "callback",
+                "downloadCode": "quote-code",
+            }
+            return httpx.Response(200, json={"downloadUrl": _SIGNED_MEDIA})
+        return httpx.Response(200, content=contents[expected_kind])
+
+    requests, _ = mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    inbound = asyncio.Queue()
+    adapter.set_inbound_handler(inbound.put)
+    try:
+        await adapter._handle_message(_dt_message(robotCode="callback", **quote_fields))
+        message = await _next(inbound)
+        assert message.text == "这个呢？"
+        assert (message.reply_to_message_id, message.reply_to_sender, message.reply_to_text) == (
+            expected_id,
+            expected_sender,
+            expected_text,
+        )
+        if expected_kind:
+            (quoted,) = message.attachments
+            assert quoted.kind == expected_kind
+            assert Path(quoted.local_path).read_bytes() == contents[expected_kind]
+        else:
+            assert not message.attachments and not requests
+    finally:
+        await adapter.stop()
+
+
+async def test_dingtalk_quote_cache_restores_local_media_and_stays_in_chat(
+    tmp_path,
+    monkeypatch,
+    mock_http,
+):
+    now = 1000.0
+    monkeypatch.setattr(dingtalk, "monotonic", lambda: now)
+
+    def http(request):
+        if str(request.url) == _WEBHOOK:
+            return httpx.Response(200, json={"errcode": 0, "messageId": "bot-text"})
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if request.url.path.endswith("/messageFiles/download"):
+            return httpx.Response(200, json={"downloadUrl": _SIGNED_MEDIA})
+        if str(request.url) == _SIGNED_MEDIA:
+            return httpx.Response(200, content=_PNG)
+        if request.url.path == "/media/upload":
+            return httpx.Response(200, json={"errcode": 0, "media_id": "@report"})
+        assert json.loads(request.content)["msgKey"] == "sampleFile"
+        return httpx.Response(
+            200,
+            json={"processQueryKey": "bot-process", "msgId": "bot-file"},
+        )
+
+    requests, _ = mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    inbound = asyncio.Queue()
+    adapter.set_inbound_handler(inbound.put)
+    local_pdf = _local_attachment(
+        tmp_path, "报告.pdf", _PDF, AttachmentKind.FILE, url=_SIGNED_MEDIA
+    )
+
+    async def quote_message(original_id, query_id, **overrides):
+        await adapter._handle_message(
+            _dt_message(
+                msgId=query_id,
+                text={"content": "继续", "isReplyMsg": True, "originalMsgId": original_id},
+                **overrides,
+            )
+        )
+        return await _next(inbound)
+
+    try:
+        await adapter._handle_message(
+            _dt_message(
+                msgtype="picture",
+                msgId="user-pic",
+                content={"downloadCode": "known-code"},
+                text={},
+                **_dt_webhook(),
+            ),
+        )
+        original = await _next(inbound)
+        assert (
+            await adapter.send(
+                _outbound(
+                    ChannelType.DINGTALK, "staff-1", text="以前的答复", attachments=[local_pdf]
+                ),
+            )
+            == "bot-text"
+        )
+        before_quotes = len(requests)
+        quoted_pic = await quote_message("user-pic", "reply-1")
+        assert quoted_pic.reply_to_sender == "Alice" and quoted_pic.reply_to_text == "[图片]"
+        assert quoted_pic.attachments == original.attachments
+        quoted_text = await quote_message("bot-text", "reply-2")
+        assert quoted_text.reply_to_sender == "Muse" and quoted_text.reply_to_text == "以前的答复"
+        quoted_file = await quote_message("bot-file", "reply-3")
+        assert (
+            quoted_file.reply_to_sender == "Muse"
+            and quoted_file.reply_to_text == "[文件：报告.pdf]"
+        )
+        assert quoted_file.attachments == [local_pdf.model_copy(update={"url": None})]
+        alias = await quote_message("bot-process", "reply-alias")
+        assert alias.attachments == quoted_file.attachments
+        await adapter._handle_message(
+            _dt_message(
+                msgId="reply-with-two-ids",
+                originalMsgId="bot-file",
+                text={
+                    "content": "继续",
+                    "repliedMsg": {"msgId": "other-quote-id", "msgType": "file"},
+                },
+            ),
+        )
+        alias = await _next(inbound)
+        assert (
+            alias.reply_to_message_id == "bot-file" and alias.attachments == quoted_file.attachments
+        )
+
+        other_dm = await quote_message("bot-text", "reply-4", senderStaffId="staff-2")
+        other_scope = await quote_message(
+            "user-pic",
+            "reply-5",
+            conversationType="2",
+            conversationId="staff-1",
+        )
+        for miss in (other_dm, other_scope):
+            assert miss.reply_to_text == "[原消息内容未提供]" and not miss.attachments
+        now += 24 * 60 * 60
+        expired = await quote_message("bot-text", "reply-6")
+        assert expired.reply_to_text == "[原消息内容未提供]" and not expired.attachments
+        assert len(requests) == before_quotes
+    finally:
+        await adapter.stop()
+
+
+async def test_dingtalk_quote_cache_evicts_oldest_entries(tmp_path):
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    inbound = asyncio.Queue()
+    adapter.set_inbound_handler(inbound.put)
+    for index in range(201):
+        await adapter._handle_message(_dt_message(msgId=f"m-{index}", text={"content": str(index)}))
+        await _next(inbound)
+    for original, expected in (("m-0", "[原消息内容未提供]"), ("m-200", "200")):
+        await adapter._handle_message(
+            _dt_message(
+                msgId=f"reply-{original}",
+                text={"content": "继续", "isReplyMsg": True, "originalMsgId": original},
+            ),
+        )
+        assert (await _next(inbound)).reply_to_text == expected
+
+
+def _uploaded_media(request):
+    form = BytesParser(policy=policy.default).parsebytes(
+        f"Content-Type: {request.headers['Content-Type']}\r\n\r\n".encode() + request.content
+    )
+    (part,) = form.iter_parts()
+    assert part.get_param("name", header="Content-Disposition") == "media"
+    return part.get_filename(), part.get_payload(decode=True)
+
+
+@pytest.mark.parametrize(
+    ("scope", "has_cover"),
+    [(ChatScope.PRIVATE, True), (ChatScope.GROUP, True), (ChatScope.GROUP, False)],
+)
+async def test_dingtalk_delivers_ordered_text_and_outbound_media(
+    tmp_path,
+    monkeypatch,
+    mock_http,
+    caplog,
+    scope,
+    has_cover,
+):
+    caplog.set_level(logging.DEBUG)
+    private = scope == ChatScope.PRIVATE
+    chat_id = "staff-1" if private else "cid-group"
+    target = {"userIds": [chat_id]} if private else {"openConversationId": chat_id}
+    suffix = "/oToMessages/batchSend" if private else "/groupMessages/send"
+    events = []
+    cover, audio = b"\xff\xd8\xff thumbnail", b"ID3 fixture voice"
+
+    async def media_tool(program, *args):
+        assert "-protocol_whitelist" in args and "file" in args
+        if program == "ffmpeg":
+            assert Path(args[args.index("-i") + 1]).name == "视频.mp4"
+            return cover if has_cover else b""
+        assert program == "ffprobe" and Path(args[-1]).name == "语音.mp3"
+        return b"1.25\n"
+
+    monkeypatch.setattr(dingtalk, "_media_tool", media_tool)
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if request.url.path == "/media/upload":
+            assert request.method == "POST" and request.url.host == "oapi.dingtalk.com"
+            assert request.url.params["access_token"] == _DT_ACCESS
+            assert "x-acs-dingtalk-access-token" not in request.headers
+            name, binary = _uploaded_media(request)
+            events.append(("upload", request.url.params["type"], name, binary))
+            return httpx.Response(200, json={"errcode": 0, "media_id": f"@{name}"})
+        body = json.loads(request.content)
+        if str(request.url) == _WEBHOOK:
+            assert private and body["msgtype"] == "markdown"
+            events.append(("text", body["markdown"]["text"]))
+            return httpx.Response(200, json={"errcode": 0, "messageId": f"id-{len(events)}"})
+        assert request.url.path == f"/v1.0/robot{suffix}"
+        assert request.headers["x-acs-dingtalk-access-token"] == _DT_ACCESS
+        assert body.pop("robotCode") == "configured-robot"
+        key, param = body.pop("msgKey"), json.loads(body.pop("msgParam"))
+        assert body == target
+        events.append(("text", param["text"]) if key == "sampleMarkdown" else (key, param))
+        return httpx.Response(200, json={"processQueryKey": f"id-{len(events)}"})
+
+    requests, clients = mock_http(http)
+    adapter = DingTalkAdapter(
+        _settings(
+            tmp_path,
+            DINGTALK_ROBOT_CODE="configured-robot",
+            HTTPS_PROXY=_PROXY,
+            PROXY_ENABLED=True,
+            PROXY_ONLY=True,
+        )
+    )
+    text = "第一条答复" + "字" * 3800
+    try:
+        if private:
+            await adapter._handle_message(_dt_message(**_dt_webhook()))
+        attachments = [
+            _local_attachment(tmp_path, "图.png", _PNG, AttachmentKind.IMAGE),
+            _local_attachment(tmp_path, "资料.pdf", _PDF, AttachmentKind.FILE),
+            _local_attachment(tmp_path, "语音.mp3", audio, AttachmentKind.VOICE),
+            _local_attachment(tmp_path, "视频.mp4", _MP4, AttachmentKind.VIDEO, duration_sec=8),
+        ]
+        assert adapter.split_assistant_messages is True
+        assert (
+            await adapter.send(
+                _outbound(
+                    ChannelType.DINGTALK,
+                    chat_id,
+                    scope=scope,
+                    text=text,
+                    attachments=attachments,
+                )
+            )
+            == "id-1"
+        )
+        await adapter.send(_outbound(ChannelType.DINGTALK, chat_id, scope=scope, text="第二条答复"))
+        expected_video = (
+            [
+                ("upload", "image", "cover.jpg", cover),
+                (
+                    "sampleVideo",
+                    {
+                        "videoMediaId": "@视频.mp4",
+                        "videoType": "mp4",
+                        "picMediaId": "@cover.jpg",
+                        "duration": "8",
+                    },
+                ),
+            ]
+            if has_cover
+            else [
+                ("sampleFile", {"mediaId": "@视频.mp4", "fileName": "视频.mp4", "fileType": "mp4"}),
+            ]
+        )
+        assert events == [
+            ("text", text[:3800]),
+            ("text", text[3800:]),
+            ("upload", "image", "图.png", _PNG),
+            ("sampleImageMsg", {"photoURL": "@图.png"}),
+            ("upload", "file", "资料.pdf", _PDF),
+            ("sampleFile", {"mediaId": "@资料.pdf", "fileName": "资料.pdf", "fileType": "pdf"}),
+            ("upload", "voice", "语音.mp3", audio),
+            ("sampleAudio", {"mediaId": "@语音.mp3", "duration": "1250"}),
+            ("upload", "video", "视频.mp4", _MP4),
+            *expected_video,
+            ("text", "第二条答复"),
+        ]
+        assert sum(req.url.path.endswith("/accessToken") for req in requests) == 1
+        assert [route for route, _ in clients] == [_PROXY]
+    finally:
+        await adapter.stop()
+    for secret in (
+        _DT_ACCESS,
+        "第一条答复",
+        "第二条答复",
+        "unit-session-secret",
+        "unit-proxy-secret",
+    ):
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("oversize", "超过钉钉上传限制（2 MB）"),
+        ("upload", "错误码 40006"),
+        ("permission", "企业内机器人发送消息权限"),
+        ("signed-link", "缺少本地附件"),
+    ],
+)
+async def test_dingtalk_reports_outbound_attachment_failures(
+    tmp_path,
+    mock_http,
+    caplog,
+    failure,
+    reason,
+):
+    caplog.set_level(logging.DEBUG)
+    unsafe = f"{_DT_SECRET} {_DT_ACCESS} {_SIGNED_MEDIA} unit-message-content"
+
+    def http(request):
+        if str(request.url) == _WEBHOOK:
+            return httpx.Response(200, json={"errcode": 0})
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if request.url.path == "/media/upload":
+            if failure == "upload":
+                return httpx.Response(200, json={"errcode": 40006, "errmsg": unsafe})
+            return httpx.Response(200, json={"errcode": 0, "media_id": "@fixture-media"})
+        assert failure == "permission" and request.url.path.endswith("/oToMessages/batchSend")
+        return httpx.Response(400, json={"code": "auth.error", "message": unsafe})
+
+    requests, _ = mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    if failure == "oversize":
+        attachment = _local_attachment(
+            tmp_path,
+            "语音.mp3",
+            b"x" * (2 * 1024 * 1024 + 1),
+            AttachmentKind.VOICE,
+            duration_sec=1,
+        )
+    elif failure == "signed-link":
+        attachment = Attachment(kind=AttachmentKind.IMAGE, filename="图.png", url=_SIGNED_MEDIA)
+    else:
+        attachment = _local_attachment(tmp_path, "图.png", _PNG, AttachmentKind.IMAGE)
+    try:
+        await adapter._handle_message(_dt_message(**_dt_webhook()))
+        await adapter.send(
+            _outbound(
+                ChannelType.DINGTALK,
+                "staff-1",
+                text="unit-message-content",
+                attachments=[attachment],
+            )
+        )
+        first, notice = [json.loads(req.content) for req in requests if str(req.url) == _WEBHOOK]
+        assert first["markdown"]["text"] == "unit-message-content"
+        assert notice["msgtype"] == "text"
+        assert notice["text"]["content"].startswith(f"附件 {attachment.filename} 发送失败：")
+        assert reason in notice["text"]["content"]
+        if failure in ("oversize", "signed-link"):
+            assert len(requests) == 2
+        for secret in (_DT_SECRET, _DT_ACCESS, _SIGNED_MEDIA, "unit-message-content"):
+            assert secret not in caplog.text + notice["text"]["content"]
+    finally:
+        await adapter.stop()
+
+
+async def test_dingtalk_media_upload_token_compatibility(tmp_path, mock_http, caplog):
+    caplog.set_level(logging.DEBUG)
+    old_token = "unit-legacy-media-token"
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if request.url.path == "/media/upload":
+            if request.url.params["access_token"] == _DT_ACCESS:
+                return httpx.Response(
+                    200, json={"errcode": "40014", "errmsg": request.url.query.decode()}
+                )
+            assert request.url.params["access_token"] == old_token
+            return httpx.Response(200, json={"errcode": 0, "media_id": "@legacy"})
+        if request.url.path == "/gettoken":
+            assert request.method == "GET" and request.url.host == "oapi.dingtalk.com"
+            assert dict(request.url.params) == {"appkey": "unit-app", "appsecret": _DT_SECRET}
+            return httpx.Response(
+                200, json={"errcode": 0, "access_token": old_token, "expires_in": 7200}
+            )
+        assert request.url.path.endswith("/oToMessages/batchSend")
+        assert request.headers["x-acs-dingtalk-access-token"] == _DT_ACCESS
+        assert json.loads(json.loads(request.content)["msgParam"]) == {"photoURL": "@legacy"}
+        return httpx.Response(200, json={"processQueryKey": "sent"})
+
+    requests, _ = mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    blob = _local_attachment(tmp_path, "图.png", _PNG, AttachmentKind.IMAGE)
+    try:
+        assert (
+            await adapter.send(
+                _outbound(
+                    ChannelType.DINGTALK,
+                    "staff-1",
+                    text="",
+                    attachments=[blob, blob],
+                )
+            )
+            == "sent"
+        )
+        assert [req.url.path.rsplit("/", 1)[-1] for req in requests] == [
+            "accessToken",
+            "upload",
+            "gettoken",
+            "upload",
+            "batchSend",
+            "upload",
+            "batchSend",
+        ]
+    finally:
+        await adapter.stop()
+    for secret in (_DT_SECRET, _DT_ACCESS, old_token):
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("scope", (ChatScope.PRIVATE, ChatScope.GROUP))
+async def test_dingtalk_openapi_progress_is_recalled_before_the_answer(tmp_path, mock_http, scope):
+    visible = {}
+    private = scope == ChatScope.PRIVATE
+    chat_id = "staff-1" if private else "cid-group"
+    send_route = "oToMessages/batchSend" if private else "groupMessages/send"
+    recall_route = "otoMessages/batchRecall" if private else "groupMessages/recall"
+    progress = "Muse 正在思考…"
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        body = json.loads(request.content)
+        if str(request.url) == _WEBHOOK:
+            visible["answer"] = body["markdown"]["text"]
+            return httpx.Response(200, json={"errcode": 0, "messageId": "answer"})
+        assert request.headers["x-acs-dingtalk-access-token"] == _DT_ACCESS
+        assert body.pop("robotCode") == "configured"
+        if request.url.path == f"/v1.0/robot/{send_route}":
+            assert body.pop("msgKey") == "sampleText"
+            assert json.loads(body.pop("msgParam")) == {"content": progress}
+            assert body == ({"userIds": [chat_id]} if private else {"openConversationId": chat_id})
+            visible["progress-id"] = progress
+            return httpx.Response(200, json={"processQueryKey": "progress-id"})
+        assert request.url.path == f"/v1.0/robot/{recall_route}"
+        assert body.pop("processQueryKeys") == ["progress-id"]
+        assert body == ({} if private else {"openConversationId": chat_id})
+        visible.pop("progress-id")
+        return httpx.Response(200, json={"successResult": ["progress-id"], "failedResult": {}})
+
+    requests, _ = mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path, DINGTALK_ROBOT_CODE="configured"))
+    try:
+        await adapter._handle_message(
+            _dt_message(
+                conversationType="1" if private else "2",
+                conversationId=chat_id,
+                **_dt_webhook(),
+            )
+        )
+        progress_id = await adapter.send_progress(
+            chat_id, progress, scope=scope, reply_to_message_id="dm-1"
+        )
+        assert progress_id == "progress-id" and visible == {progress_id: progress}
+        assert not await adapter.edit_progress(chat_id, progress_id, "思考详情", scope=scope)
+        assert not await adapter.delete_message("another-chat", progress_id)
+        assert await adapter.delete_message(chat_id, progress_id)
+        assert not await adapter.delete_message(chat_id, progress_id)
+        assert (
+            await adapter.send(
+                _outbound(
+                    ChannelType.DINGTALK,
+                    chat_id,
+                    scope=scope,
+                    text="答案",
+                )
+            )
+            == "answer"
+        )
+        assert visible == {"answer": "答案"}
+        assert [req.url.path for req in requests] == [
+            "/v1.0/oauth2/accessToken",
+            f"/v1.0/robot/{send_route}",
+            f"/v1.0/robot/{recall_route}",
+            "/robot/sendBySession",
+        ]
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize("failure", ("send", "no-key", "recall-http", "recall-result"))
+async def test_dingtalk_progress_graceful_degradation(tmp_path, mock_http, caplog, failure):
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        if str(request.url) == _WEBHOOK:
+            assert json.loads(request.content)["markdown"]["text"] == "答案"
+            return httpx.Response(200, json={"errcode": 0, "messageId": "answer"})
+        if request.url.path.endswith("/batchSend"):
+            if failure == "send":
+                return httpx.Response(
+                    403, json={"code": "Forbidden.AccessDenied", "message": _DT_ACCESS}
+                )
+            if failure == "no-key":
+                return httpx.Response(200, json={})
+            return httpx.Response(200, json={"processQueryKey": "progress"})
+        if failure == "recall-http":
+            raise httpx.ReadTimeout(f"secret: {_DT_ACCESS}")
+        assert failure == "recall-result"
+        return httpx.Response(
+            200, json={"successResult": [], "failedResult": {"progress": _DT_ACCESS}}
+        )
+
+    requests, _ = mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    try:
+        await adapter._handle_message(_dt_message(**_dt_webhook()))
+        progress_id = await adapter.send_progress("staff-1", "Muse 正在思考…")
+        if failure in ("send", "no-key"):
+            assert progress_id is None
+        else:
+            assert progress_id == "progress"
+            assert not await adapter.delete_message("staff-1", progress_id)
+        if failure != "send":
+            before = len(requests)
+            assert await adapter.send_progress("staff-1", "Muse 正在思考…") is None
+            assert len(requests) == before
+        assert (
+            await adapter.send(_outbound(ChannelType.DINGTALK, "staff-1", text="答案")) == "answer"
+        )
+        assert [str(req.url) for req in requests if req.url.host == "oapi.dingtalk.com"] == [
+            _WEBHOOK
+        ]
+        assert not caplog.text
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize(
+    ("status", "payload", "persistent"),
+    [
+        (429, {}, False),
+        (400, {"code": "Throttling"}, False),
+        (403, {"code": "Forbidden.AccessDenied.QpsLimitForApi"}, True),
+        (200, {"flowControlledStaffIdList": ["staff-1"]}, False),
+    ],
+)
+async def test_dingtalk_rate_limits_retry_once_in_order(
+    tmp_path,
+    monkeypatch,
+    mock_http,
+    status,
+    payload,
+    persistent,
+):
+    waits, sends = [], []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr(dingtalk.asyncio, "sleep", sleep)
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        body = json.loads(request.content)
+        sends.append(json.loads(body["msgParam"])["text"])
+        if len(sends) == 1 or persistent:
+            return httpx.Response(status, json=payload, headers={"Retry-After": "120"})
+        return httpx.Response(200, json={"processQueryKey": f"message-{len(sends)}"})
+
+    mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    text = "字" * 3800 + "后续"
+    try:
+        message = _outbound(ChannelType.DINGTALK, "staff-1", text=text)
+        if persistent:
+            with pytest.raises(RuntimeError, match="频率受限"):
+                await adapter.send(message)
+        else:
+            assert await adapter.send(message) == "message-2"
+        assert sends == [text[:3800]] * 2 + ([] if persistent else ["后续"])
+        assert waits == [3.0]
+    finally:
+        await adapter.stop()
+
+
+async def test_dingtalk_group_markdown_respects_utf8_byte_limit(tmp_path, mock_http):
+    chunks = []
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            return _dt_token()
+        param = json.loads(request.content)["msgParam"]
+        assert len(param.encode("utf-8")) <= 15000
+        chunk = json.loads(param)["text"]
+        assert len(chunk) <= 3800
+        chunks.append(chunk)
+        return httpx.Response(200, json={"processQueryKey": f"chunk-{len(chunks)}"})
+
+    mock_http(http)
+    adapter = DingTalkAdapter(_settings(tmp_path))
+    text = "🌊" * 3800
+    try:
+        await adapter.send(
+            _outbound(ChannelType.DINGTALK, "cid-group", scope=ChatScope.GROUP, text=text)
+        )
+        assert "".join(chunks) == text and len(chunks) == 2
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize("phase", ("upload", "download"))
+async def test_dingtalk_proxy_only_blocks_the_oapi_and_signed_media_hosts(
+    tmp_path,
+    mock_http,
+    caplog,
+    phase,
+):
+    caplog.set_level(logging.DEBUG)
+    settings = _settings(
+        tmp_path,
+        HTTPS_PROXY=_PROXY,
+        PROXY_ENABLED=True,
+        PROXY_ONLY=True,
+        NO_PROXY="*,oapi.dingtalk.com,files.dingtalk.example",
+    )
+    manager = ProxyManager(settings)
+
+    def http(request):
+        if request.url.path.endswith("/accessToken"):
+            if phase == "upload":
+                manager.config.default_proxy = ""
+            return _dt_token()
+        if phase == "download" and request.url.path.endswith("/messageFiles/download"):
+            manager.config.default_proxy = ""
+            return httpx.Response(200, json={"downloadUrl": _SIGNED_MEDIA})
+        pytest.fail("strict proxy policy permitted a media request")
+
+    requests, clients = mock_http(http)
+    adapter = DingTalkAdapter(settings, proxy_manager=manager)
+    inbound = asyncio.Queue()
+    adapter.set_inbound_handler(inbound.put)
+    try:
+        if phase == "upload":
+            image = _local_attachment(tmp_path, "图.png", _PNG, AttachmentKind.IMAGE)
+            with pytest.raises(ProxyRequiredError, match="仅走代理"):
+                await adapter.send(
+                    _outbound(ChannelType.DINGTALK, "staff-1", text="", attachments=[image])
+                )
+            assert len(requests) == 1
+        else:
+            await adapter._handle_message(
+                _dt_message(
+                    msgtype="picture",
+                    text={},
+                    content={"downloadCode": "fixture"},
+                )
+            )
+            message = await _next(inbound)
+            assert "仅走代理" in message.text and not message.attachments
+            assert len(requests) == 2
+        assert [route for route, _ in clients] == [_PROXY]
+        assert all(req.url.host == "api.dingtalk.com" for req in requests)
+        assert "仅走代理" in adapter.status().extra["last_error"]
+    finally:
+        await adapter.stop()
+    assert _SIGNED_MEDIA not in caplog.text and _DT_ACCESS not in caplog.text
 
 
 async def _dc_event(socket, op, data=None, *, seq=None, name=None):

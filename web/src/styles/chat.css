@@ -64,7 +64,7 @@
 .message-avatar, .system-avatar { width: 28px; height: 28px; flex: none; margin-top: 1px; border-radius: 8px; }
 .system-avatar { display: grid; place-items: center; background: var(--muted); color: var(--primary); }
 .message-main { min-width: 0; max-width: calc(100% - 37px); }
-.chat-message-own .message-main { max-width: min(88%, 620px); }
+.chat-message-own .message-main, .chat-send-note { max-width: min(88%, 620px); }
 .message-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; color: var(--foreground); font-size: 12px; font-weight: 750; }
 .chat-message-own .message-meta { justify-content: flex-end; }
 .message-meta time { color: var(--muted-foreground); font: 11px var(--font-mono); }
@@ -155,9 +155,11 @@ a.attachment-chip:hover { background: var(--muted); }
 .attachment-chip small { color: var(--muted-foreground); }
 .attachment-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thinking-row { display: flex; align-items: center; gap: 10px; color: var(--muted-foreground); }
+.chat-send-note { display: grid; justify-items: end; align-self: flex-end; gap: 4px; }
+.send-note-draft { display: block; margin-top: 4px; color: var(--foreground); white-space: pre-wrap; }
 .composer-foot { padding: 10px clamp(14px, 3vw, 37px) max(14px, env(safe-area-inset-bottom)); flex: none; }
 .composer-width { width: min(100%, 814px); margin: 0 auto; }
-.composer-width > .trouble { margin-bottom: 8px; }
+.composer-status { color: var(--muted-foreground); font-size: 12px; }
 .composer-width .chat-composer { border-radius: 14px; background: var(--background); border-color: var(--border-strong); padding: 7px 9px 8px; }
 .composer-width .chat-composer:focus-within { border-color: var(--ring); box-shadow: 0 0 0 1px var(--ring); }
 .chat-composer textarea::placeholder { color: var(--muted-foreground); }
@@ -183,6 +185,6 @@ a.attachment-chip:hover { background: var(--muted); }
   .conversation .mobile-sessions { min-height: 36px; }
   .chat-timeline { padding-top: 15px; gap: 13px; }
   .composer-foot { padding-top: 7px; }
-  .chat-message-own .message-main { max-width: 93%; }
+  .chat-message-own .message-main, .chat-send-note { max-width: 93%; }
   .preview-image img { max-height: 220px; }
 }

@@ -928,6 +928,190 @@ async def test_gateway_text_reply_settles_without_waiting_media_quiet_window(
     assert elapsed < 1.0
 
 
+async def test_gateway_collects_completed_commentary_without_draft_duplicates(settings, wire):
+    gateway = MuseGateway(settings)
+    wire.histories[None] = []
+    events = [
+        chat_event(1, "user", "go"),
+        chat_event(2, text="工作步骤", channel="commentary", status=None),
+        chat_event(3, text="部分内容", status=None),
+        chat_event(4, text="完整内容", message_id="msg-3"),
+        chat_event(5, text="临时过程标签", is_commentary=True),
+        chat_event(6, text="另一条回复", message_id="msg-5"),
+    ]
+    wire._open.side_effect = lambda *_args, **_kwargs: wire.histories[None].extend(events)
+
+    reply = await gateway.send_message("go")
+
+    assert not reply.timed_out
+    assert reply.text == "完整内容\n\n另一条回复"
+    assert [m.seq for m in reply.messages] == [4, 6]
+    assert [(m.seq, m.text) for m in reply.commentary_messages] == [(2, "工作步骤")]
+    assert reply.commentaries == ["工作步骤", "部分内容", "临时过程标签"]
+    assert [m.seq for m in await gateway.get_history()] == [1, 2, 3, 4, 5, 6]
+
+
+async def test_gateway_interjection_waits_for_a_fresh_reply_to_an_attachment_only_echo(
+    settings, wire, monkeypatch
+):
+    monkeypatch.setattr(gateway_module, "_POLL_INTERVAL", 0.001)
+    monkeypatch.setattr(gateway_module, "_PAGE_SIZE", 2)
+    gateway = MuseGateway(settings)
+    sid = "side"
+    wire.histories[sid] = [chat_event(10, text="previous turn")]
+    first_answer, release_progress, stale_seen = (asyncio.Event() for _ in range(3))
+
+    async def progress(text):
+        if text == "first answer":
+            first_answer.set()
+            await release_progress.wait()
+        elif text == "late answer to first prompt":
+            stale_seen.set()
+
+    def open_stream(method, *, body):
+        assert method == "chat.stream" and body["session_id"] == sid
+        if body["items"][0]["type"] == "text":
+            wire.histories[sid].extend([
+                chat_event(11, "user", "first"),
+                chat_event(12, text="old draft", status=None),
+                chat_event(13, text="first answer", reply_to_message_id="msg-11"),
+            ])
+        else:
+            assert body["items"] == [{
+                "type": "file", "filename": "notes.txt", "mime_type": "text/plain",
+                "data_base64": "bm90ZXM=",
+            }]
+            wire.histories[sid].extend([
+                chat_event(
+                    14, "user", "[file:text/plain workspace/user/files/notes.txt]",
+                    metadata={"attachments": [{"path": "workspace/user/files/notes.txt"}]},
+                ),
+                chat_event(15, text="late answer to first prompt", reply_to_message_id="msg-11"),
+                chat_event(16, "system", "enough events to put the user echo on the previous page"),
+            ])
+
+    wire._open.side_effect = open_stream
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(gateway.send_message("first", session_id=sid, on_progress=progress))
+        await first_answer.wait()
+        assert await gateway.interject(
+            "",
+            session_id=sid,
+            attachments=[Attachment(
+                kind="file", filename="notes.txt", mime_type="text/plain", data_b64="bm90ZXM="
+            )],
+        )
+        release_progress.set()
+        await stale_seen.wait()
+        assert not first.done()
+        wire.histories[sid].append(
+            chat_event(17, text="answer to the file", reply_to_message_id="msg-14")
+        )
+
+    reply = first.result()
+    assert not reply.timed_out
+    assert [m.seq for m in reply.messages] == [13, 15, 17]
+    assert not reply.commentary_messages
+    assert reply.last_seq == 17 and "answer to the file" in reply.text
+    assert not await gateway.interject("after settle", session_id=sid)
+    assert wire._open.call_count == 2
+
+
+async def test_interjection_reserves_the_quiet_window_before_preparing_items(
+    settings, wire, monkeypatch
+):
+    monkeypatch.setattr(gateway_module, "_POLL_INTERVAL", 0.001)
+    gateway = MuseGateway(settings)
+    wire.histories[None] = []
+    ready, release_progress = asyncio.Event(), asyncio.Event()
+    preparing, release_items = asyncio.Event(), asyncio.Event()
+    staging_update, unconfirmed_update = asyncio.Event(), asyncio.Event()
+    prepare_items = gateway_module.prepare_outbound_items
+
+    async def prepare(muse, text, attachments):
+        if ready.is_set():
+            preparing.set()
+            await release_items.wait()
+        return await prepare_items(muse, text, attachments)
+
+    monkeypatch.setattr(gateway_module, "prepare_outbound_items", prepare)
+
+    async def progress(text):
+        if text == "first answer":
+            ready.set()
+            await release_progress.wait()
+        elif text == "while staging":
+            staging_update.set()
+        elif text == "before the new echo":
+            unconfirmed_update.set()
+
+    def open_stream(_method, *, body):
+        assert body["items"] == [{"type": "text", "text": "repeat"}]
+        if not ready.is_set():
+            wire.histories[None].extend([
+                chat_event(1, "user", "repeat"),
+                chat_event(2, text="first answer"),
+            ])
+
+    wire._open.side_effect = open_stream
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(gateway.send_message("repeat", on_progress=progress))
+        await ready.wait()
+        turn = gateway._turns[None]
+        original_deadline = turn.deadline
+        follow_up = tasks.create_task(gateway.interject("repeat"))
+        await preparing.wait()
+        assert original_deadline < turn.deadline <= turn.hard_deadline
+        wire.histories[None].append(chat_event(3, text="while staging"))
+        release_progress.set()
+        await staging_update.wait()
+        assert not first.done()
+        release_items.set()
+        assert await follow_up
+        wire.histories[None].append(chat_event(4, text="before the new echo"))
+        await unconfirmed_update.wait()
+        assert not first.done()
+        wire.histories[None].extend([
+            chat_event(5, "user", "repeat"),
+            chat_event(6, text="second answer", reply_to_message_id="msg-5"),
+        ])
+
+    assert not first.result().timed_out
+    assert [m.seq for m in first.result().messages] == [2, 3, 4, 6]
+    assert wire._open.call_count == 2
+
+
+async def test_gateway_rejected_interjection_keeps_the_original_reply(settings, wire, monkeypatch):
+    monkeypatch.setattr(gateway_module, "_POLL_INTERVAL", 0.001)
+    gateway = MuseGateway(settings)
+    wire.histories[None] = []
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def progress(_text):
+        ready.set()
+        await release.wait()
+
+    def open_stream(_method, *, body):
+        if body["items"][0]["text"] == "second":
+            raise sdk.GatewayError(503, "private response body")
+        wire.histories[None].extend([
+            chat_event(1, "user", "first"),
+            chat_event(2, text="first answer", reply_to_message_id="msg-1"),
+        ])
+
+    wire._open.side_effect = open_stream
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(gateway.send_message("first", on_progress=progress))
+        await ready.wait()
+        with pytest.raises(MuseGatewayError, match=r"发送消息失败.*503") as exc:
+            await gateway.interject("second")
+        assert "private response" not in str(exc.value)
+        release.set()
+
+    assert first.result().text == "first answer" and not first.result().timed_out
+    assert wire._open.call_count == 2
+
+
 async def test_gateway_approvals_sentinel_401_does_not_invalidate_valid_cookie(settings, wire):
     gateway = MuseGateway(settings)
     await gateway.connect()

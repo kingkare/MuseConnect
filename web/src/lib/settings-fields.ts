@@ -156,6 +156,8 @@ export const settingsFields = {
     ...ttsFields,
   ],
   muse: [
+    { key: "interject_enabled", label: "允许插话（处理中直接发送下一句）", kind: "switch",
+      hint: "开启后，Muse 回复期间发送的新消息会立即送达并并入当前回复；关闭则排队等待。" },
     { key: "watch_interval_sec", label: "轮询间隔（秒）", kind: "number", min: 0.5, max: 60, hint: "每隔多久检查一次 Muse 主动消息。" },
     { key: "reply_timeout_sec", label: "回复超时（秒）", kind: "number", min: 10, max: 900, hint: "发出消息后，等待 Muse 回复的最长时间。" },
     { key: "reply_quiet_sec", label: "文本静默窗口（秒）", kind: "number", min: 0.2, max: 30, hint: "文本停止更新多久后，将当前回复视为完整。" },

@@ -1,6 +1,6 @@
 import {
-  useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type ClipboardEvent, type DragEvent, type FormEvent, type MouseEvent, type ReactNode,
+  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
+  type ClipboardEvent, type DragEvent, type FormEvent, type MouseEvent,
 } from "react";
 import {
   AtSign, Check, ChevronDown, ChevronRight, Download, FileText, ImageIcon, MessageSquare,
@@ -24,17 +24,30 @@ import { dayLabel, fileSize, sessionTitle, stampLabel, timeLabel } from "@/lib/p
 import { cn } from "@/lib/utils";
 
 type Draft = { text: string; files: File[] };
-type Turn = { id: number; draft: Draft; createdAt: string };
+type Turn = { id: number; draft: Draft; createdAt: string; state: "sending" | "merged" };
+type SendNote = { id: number; message: string; draft?: Draft };
+type TurnResult = { kind: "merged" } | { kind: "reply"; reply: MuseReply } | { kind: "failed"; message: string };
+type ConversationState = { draft: Draft; messages?: MuseMessage[]; pending: Turn[]; sendNotes: SendNote[] };
 const emptyDraft: Draft = { text: "", files: [] };
+const emptyConversation: ConversationState = { draft: emptyDraft, pending: [], sendNotes: [] };
 const sideGroup = "side-chats";
+const composerInputId = "chat-composer-input";
 
 function messageKey(message: MuseMessage) {
   return message.message_id || `${message.seq}:${message.role}:${message.created_at}`;
 }
 
+function uniqueMessages(items: MuseMessage[]) {
+  return [...new Map(items.map((item) => [messageKey(item), item])).values()];
+}
+
+function outgoingId(turn: Turn) {
+  return `local-${turn.id}`;
+}
+
 function toOutgoing(turn: Turn, sessionId: SessionId): MuseMessage {
   return {
-    session_id: sessionId, message_id: `local-${turn.id}`, seq: 0, role: "user",
+    session_id: sessionId, message_id: outgoingId(turn), seq: 0, role: "user",
     text: turn.draft.text, is_commentary: false, created_at: turn.createdAt,
     attachments: turn.draft.files.map((file) => ({
       filename: file.name, mime_type: file.type, kind: file.type.startsWith("image/") ? "image" : "file", size_bytes: file.size,
@@ -42,14 +55,13 @@ function toOutgoing(turn: Turn, sessionId: SessionId): MuseMessage {
   };
 }
 
-function replyMessages(reply: MuseReply, outgoing: MuseMessage) {
+function replyMessages(reply: MuseReply, outgoing: Turn) {
   const items = [...reply.messages];
-  if (!items.some((item) => item.role === "user")) items.unshift(outgoing);
   let lastAnswer = items.length - 1;
   while (lastAnswer >= 0 && (items[lastAnswer].role !== "assistant" || items[lastAnswer].is_commentary)) lastAnswer--;
   if (lastAnswer === -1 && (reply.text || reply.attachments.length || reply.choices?.length)) {
     items.push({
-      session_id: reply.session_id, message_id: `reply-${outgoing.message_id}`, seq: reply.last_seq,
+      session_id: reply.session_id, message_id: `reply-${outgoingId(outgoing)}`, seq: reply.last_seq,
       role: "assistant", text: reply.text, attachments: reply.attachments, choices: reply.choices ?? [],
       is_commentary: false, created_at: new Date().toISOString(),
     });
@@ -64,6 +76,59 @@ function replyMessages(reply: MuseReply, outgoing: MuseMessage) {
     items[lastAnswer] = { ...item, attachments, choices };
   }
   return items;
+}
+
+function mergeReply(messages: MuseMessage[], reply: MuseReply, turns: Turn[]) {
+  const anchor = outgoingId(turns[turns.length - 1]);
+  const existing = new Set(messages.map(messageKey));
+  const confirmed = new Map<string, MuseMessage>();
+  let userIndex = 0;
+  const answers = replyMessages(reply, turns[0]).filter((item) => {
+    if (item.role === "user" && userIndex < turns.length) {
+      confirmed.set(outgoingId(turns[userIndex++]), item);
+      return false;
+    }
+    const id = messageKey(item);
+    if (existing.has(id)) {
+      confirmed.set(id, item);
+      return false;
+    }
+    return true;
+  });
+  // Keep the send order even when HTTP replies arrive out of order.
+  return uniqueMessages(messages.flatMap((item) => {
+    const id = messageKey(item);
+    const outgoing = confirmed.get(id) ?? item;
+    return id === anchor ? [outgoing, ...answers] : [outgoing];
+  }));
+}
+
+function settleTurn(chat: ConversationState, turn: Turn, result: TurnResult): ConversationState {
+  const index = chat.pending.findIndex(({ id }) => id === turn.id);
+  if (result.kind === "merged" && index > 0) {
+    return {
+      ...chat,
+      pending: chat.pending.map((item) => item.id === turn.id ? { ...item, state: "merged" } : item),
+    };
+  }
+  // A reply (or failure) settles any following acknowledgements up to the next
+  // outstanding request. If an acknowledgement arrives last, it can settle here too.
+  const next = chat.pending.findIndex((item, position) => position > index && item.state === "sending");
+  const end = next === -1 ? chat.pending.length : next;
+  const pending = [...chat.pending.slice(0, index), ...chat.pending.slice(end)];
+  let messages = chat.messages ?? [];
+  let note: SendNote | undefined;
+  if (result.kind === "reply") {
+    messages = mergeReply(messages, result.reply, chat.pending.slice(index, end));
+    if (result.reply.timed_out) note = { id: turn.id, message: "等待 Muse 回复超时。可刷新消息查看后续回复。" };
+  } else if (result.kind === "failed") {
+    messages = messages.filter((item) => messageKey(item) !== outgoingId(turn));
+    note = { id: turn.id, message: result.message, draft: turn.draft };
+  }
+  return {
+    ...chat, pending, messages: pending.length ? messages : messages.slice(-50),
+    sendNotes: note ? [...chat.sendNotes, note] : chat.sendNotes,
+  };
 }
 
 function AttachmentLink({ attachment, api }: { attachment: Attachment; api: ConsoleApi }) {
@@ -156,13 +221,13 @@ function MessageChoices({
 }
 
 function Message({
-  item, api, optimistic, onPickChoice, sending,
+  item, api, pendingState, onPickChoice, choicesDisabled,
 }: {
   item: MuseMessage;
   api: ConsoleApi;
-  optimistic?: boolean;
+  pendingState?: Turn["state"];
   onPickChoice?: (option: string) => void;
-  sending?: boolean;
+  choicesDisabled?: boolean;
 }) {
   const own = item.role === "user";
   const name = own ? "你" : item.role === "assistant" ? "Muse" : "系统";
@@ -176,9 +241,9 @@ function Message({
           <span>{name}</span>
           {item.is_commentary && <span className="commentary-label">过程</span>}
           <time dateTime={item.created_at} title={stampLabel(item.created_at)}>{timeLabel(item.created_at)}</time>
-          {optimistic && <span className="commentary-label">发送中</span>}
+          {pendingState && <span className="commentary-label">{pendingState === "merged" ? "已插话" : "发送中"}</span>}
         </div>
-        <MessageBubble variant={own ? "tint" : "ghost"} align={own ? "end" : "start"} animateIn={optimistic} className="chat-bubble">
+        <MessageBubble variant={own ? "tint" : "ghost"} align={own ? "end" : "start"} animateIn={!!pendingState} className="chat-bubble">
           <MessageBubbleContent className="chat-bubble-content">
             {item.text && <div className="markdown">
               <Markdown remarkPlugins={[remarkGfm]} skipHtml components={{
@@ -198,7 +263,7 @@ function Message({
                 key={`${attachment.url || attachment.filename}-${index}`} attachment={attachment} api={api} />)}
             </div>}
             {!own && !item.is_commentary && !!choices.length && (
-              <MessageChoices choices={choices} onPick={onPickChoice} disabled={sending} />
+              <MessageChoices choices={choices} onPick={onPickChoice} disabled={choicesDisabled} />
             )}
           </MessageBubbleContent>
         </MessageBubble>
@@ -208,22 +273,25 @@ function Message({
 }
 
 function MessageDays({
-  items, api, onPickChoice, sending,
+  items, api, onPickChoice, pending,
 }: {
   items: MuseMessage[];
   api: ConsoleApi;
   onPickChoice: (option: string) => void;
-  sending: boolean;
+  pending: Turn[];
 }) {
+  const pendingStates = new Map(pending.map((turn) => [outgoingId(turn), turn.state]));
   let previousDay = "";
   return items.map((item) => {
+    const id = messageKey(item);
     const date = dayLabel(item.created_at);
     const divider = date !== previousDay;
     previousDay = date;
     return (
-      <div key={messageKey(item)} className="message-entry">
+      <div key={id} className="message-entry">
         {divider && <div className="chat-date">{date}</div>}
-        <Message item={item} api={api} onPickChoice={onPickChoice} sending={sending} />
+        <Message item={item} api={api} onPickChoice={onPickChoice}
+          pendingState={pendingStates.get(id)} choicesDisabled={!!pending.length} />
       </div>
     );
   });
@@ -288,13 +356,13 @@ function SessionRail({
   );
 }
 
-function Composer({ draft, update, send, sending, disabled, feedback }: {
+function Composer({ draft, update, send, replying, disabled }: {
   draft: Draft; update: (draft: Draft) => void; send: (text: string) => void;
-  sending: boolean; disabled: boolean; feedback?: ReactNode;
+  replying: boolean; disabled: boolean;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   function handlePaste(event: ClipboardEvent<HTMLDivElement>) {
-    if (disabled || sending) return;
+    if (disabled) return;
     const pasted: File[] = [];
     for (const item of Array.from(event.clipboardData?.items ?? [])) {
       if (item.kind === "file") {
@@ -310,8 +378,7 @@ function Composer({ draft, update, send, sending, disabled, feedback }: {
   return (
     <div className="composer-foot">
       <div className="composer-width" onPaste={handlePaste}>
-        {feedback}
-        {!sending && !!draft.files.length && (
+        {!!draft.files.length && (
           <ul className="draft-attachments" aria-label="待发送附件">
             {draft.files.map((file, index) => {
               const Icon = file.type.startsWith("image/") ? ImageIcon : FileText;
@@ -332,12 +399,15 @@ function Composer({ draft, update, send, sending, disabled, feedback }: {
             if (files.length) update({ ...draft, files: [...draft.files, ...files] });
             event.currentTarget.value = "";
           }} />
-        <PromptInput value={sending ? "" : draft.text} onValueChange={(text) => update({ ...draft, text })}
+        <PromptInput id={composerInputId} value={draft.text} onValueChange={(text) => update({ ...draft, text })}
           onSubmit={send} minRows={2} maxRows={6} className="chat-composer" autoComplete="off"
-          disabled={disabled} readOnly={sending} loading={sending} hasAttachment={!sending && !!draft.files.length}
-          labels={{ placeholder: "发送消息，或拖拽 / 粘贴文件给 Muse", label: "消息", send: "发送消息", waiting: "正在等待 Muse 回复" }}
-          leadingAction={<Button variant="ghost" size="icon" className="add-attachment" aria-label="上传图片或文件" title="上传图片或文件"
-            disabled={disabled || sending} onClick={() => picker.current?.click()}><Paperclip size={19} /></Button>} />
+          disabled={disabled} hasAttachment={!!draft.files.length}
+          labels={{ placeholder: "发送消息，或拖拽 / 粘贴文件给 Muse", label: "消息", send: "发送消息" }}
+          leadingAction={<>
+            <Button variant="ghost" size="icon" className="add-attachment" aria-label="上传图片或文件" title="上传图片或文件"
+              disabled={disabled} onClick={() => picker.current?.click()}><Paperclip size={19} /></Button>
+            <span className="composer-status" role="status">{replying ? "Muse 正在回复…" : ""}</span>
+          </>} />
       </div>
     </div>
   );
@@ -348,13 +418,10 @@ export function ChatPage({ api, live, active, notify }: {
 }) {
   const sessions = useResource(api.chats);
   const [selectedKey, setSelectedKey] = useState(sessionKey(null));
-  const [history, setHistory] = useState<Record<string, MuseMessage[]>>({});
+  const [conversations, setConversations] = useState<Record<string, ConversationState>>({});
   const [readError, setReadError] = useState<{ key: string; message: string }>();
   const [reading, setReading] = useState(false);
   const [reload, setReload] = useState(0);
-  const [drafts, setDrafts] = useState<Record<string, Draft>>({});
-  const [pending, setPending] = useState<Record<string, Turn>>({});
-  const [sendNotes, setSendNotes] = useState<Record<string, string>>({});
   const [drawer, setDrawer] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -362,7 +429,6 @@ export function ChatPage({ api, live, active, notify }: {
   const [createError, setCreateError] = useState("");
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
-  const sends = useRef(new Set<string>());
   const nextTurn = useRef(0);
   const viewport = useRef<HTMLDivElement>(null);
   const stream = useRef<HTMLDivElement>(null);
@@ -374,35 +440,37 @@ export function ChatPage({ api, live, active, notify }: {
     ?? available?.find(({ is_main }) => is_main) ?? available?.[0];
   const sessionId = selected?.session_id;
   const key = selected ? sessionKey(selected.session_id) : selectedKey;
-  const turn = pending[key];
-  const draft = drafts[key] ?? emptyDraft;
-  const messages = history[key];
+  const { draft, messages, pending, sendNotes } = conversations[key] ?? emptyConversation;
+  const replying = pending.length > 0;
   const cursor = live.chatCursors[key];
   const reconnects = live.reconnects;
   const refreshSessions = sessions.refresh;
+  const updateConversation = useCallback((apply: (chat: ConversationState) => ConversationState) => {
+    setConversations((previous) => ({ ...previous, [key]: apply(previous[key] ?? emptyConversation) }));
+  }, [key]);
 
   useEffect(() => {
     if (reconnects && active) void refreshSessions();
   }, [reconnects, active, refreshSessions]);
 
   useEffect(() => {
-    if (!active || sessionId === undefined || turn) return;
+    if (!active || sessionId === undefined || replying) return;
     const controller = new AbortController();
     setReading(true);
     setReadError(undefined);
     void api.messages(sessionId, controller.signal).then(
       (list) => {
         if (controller.signal.aborted) return;
-        const ordered = [...list].sort((a, b) => a.seq && b.seq && a.seq !== b.seq
+        const ordered = uniqueMessages(list).sort((a, b) => a.seq && b.seq && a.seq !== b.seq
           ? a.seq - b.seq : Date.parse(a.created_at) - Date.parse(b.created_at));
-        setHistory((previous) => ({ ...previous, [key]: ordered }));
+        updateConversation((chat) => chat.pending.length ? chat : { ...chat, messages: ordered });
       },
       (error: unknown) => {
         if (!controller.signal.aborted) setReadError({ key, message: errorText(error, "读取消息失败。") });
       },
     ).finally(() => { if (!controller.signal.aborted) setReading(false); });
     return () => controller.abort();
-  }, [api, active, sessionId, turn, key, cursor, reconnects, reload]);
+  }, [api, active, sessionId, replying, key, cursor, reconnects, reload, updateConversation]);
 
   useEffect(() => {
     const wide = matchMedia("(min-width: 1100px)");
@@ -419,7 +487,7 @@ export function ChatPage({ api, live, active, notify }: {
       followTail.current = true;
     }
     if (followTail.current) node.scrollTop = node.scrollHeight;
-  }, [active, key, messages, turn, readError]);
+  }, [active, key, messages, pending, readError, sendNotes]);
 
   useEffect(() => {
     const content = stream.current;
@@ -429,6 +497,7 @@ export function ChatPage({ api, live, active, notify }: {
       if (followTail.current) node.scrollTop = node.scrollHeight;
     });
     observer.observe(content);
+    observer.observe(node);
     return () => observer.disconnect();
   }, [active]);
 
@@ -458,39 +527,41 @@ export function ChatPage({ api, live, active, notify }: {
   }
 
   function updateDraft(next: Draft) {
-    setDrafts((previous) => ({ ...previous, [key]: next }));
-    if (sendNotes[key]) setSendNotes((previous) => ({ ...previous, [key]: "" }));
+    updateConversation((chat) => ({ ...chat, draft: next }));
+  }
+
+  function restoreDraft(note: SendNote) {
+    const recovered = note.draft;
+    if (!recovered) return;
+    updateConversation((chat) => ({
+      ...chat,
+      draft: {
+        text: [chat.draft.text, recovered.text].filter(Boolean).join("\n\n"),
+        files: [...chat.draft.files, ...recovered.files],
+      },
+      sendNotes: chat.sendNotes.filter(({ id }) => id !== note.id),
+    }));
+    document.getElementById(composerInputId)?.focus({ preventScroll: true });
   }
 
   async function send(text: string, includeDraftFiles = true) {
     const files = includeDraftFiles ? draft.files : [];
-    if (sessionId === undefined || sends.current.has(key) || !text && !files.length) return;
-    sends.current.add(key);
-    const next: Turn = { id: ++nextTurn.current, draft: { text, files }, createdAt: new Date().toISOString() };
+    if (sessionId === undefined || (!text && !files.length)) return;
+    const turn: Turn = { id: ++nextTurn.current, draft: { text, files }, createdAt: new Date().toISOString(), state: "sending" };
     followTail.current = true;
-    setPending((previous) => ({ ...previous, [key]: next }));
-    setSendNotes((previous) => ({ ...previous, [key]: "" }));
+    updateConversation((chat) => ({
+      ...chat,
+      draft: includeDraftFiles ? emptyDraft : chat.draft,
+      pending: [...chat.pending, turn],
+      messages: [...(chat.messages ?? []), toOutgoing(turn, sessionId)],
+    }));
     try {
-      const { reply } = await api.send(text, sessionId, files);
-      const updates = replyMessages(reply, toOutgoing(next, sessionId));
-      setHistory((previous) => {
-        const unique = new Map((previous[key] ?? []).map((item) => [messageKey(item), item]));
-        for (const item of updates) unique.set(messageKey(item), item);
-        return { ...previous, [key]: [...unique.values()].slice(-50) };
-      });
-      if (includeDraftFiles) setDrafts((previous) => ({ ...previous, [key]: emptyDraft }));
-      if (reply.timed_out) {
-        setSendNotes((previous) => ({ ...previous, [key]: "等待 Muse 回复超时。可刷新消息查看后续回复。" }));
-      }
+      const { reply, interjected } = await api.send(text, sessionId, files);
+      const result: TurnResult = (interjected ?? reply.interjected) ? { kind: "merged" } : { kind: "reply", reply };
+      updateConversation((chat) => settleTurn(chat, turn, result));
     } catch (error) {
-      setSendNotes((previous) => ({ ...previous, [key]: errorText(error, "发送失败，草稿已保留。") }));
-    } finally {
-      sends.current.delete(key);
-      setPending((previous) => {
-        const next = { ...previous };
-        delete next[key];
-        return next;
-      });
+      const message = `发送失败：${errorText(error, "请稍后重试。")}`;
+      updateConversation((chat) => settleTurn(chat, turn, { kind: "failed", message }));
     }
   }
 
@@ -501,7 +572,7 @@ export function ChatPage({ api, live, active, notify }: {
   };
   const refreshMessages = () => setReload((version) => version + 1);
   const failedRead = readError?.key === key ? readError.message : undefined;
-  const canAttach = !!selected && !turn;
+  const canAttach = !!selected;
 
   function hasDraggedFiles(event: DragEvent<HTMLElement>) {
     return Array.from(event.dataTransfer?.types ?? []).includes("Files");
@@ -567,8 +638,8 @@ export function ChatPage({ api, live, active, notify }: {
               </SheetContent>
             </Sheet>
             <Button size="icon" variant="ghost" aria-label="刷新消息" title="刷新消息" className="refresh-messages"
-              disabled={reading || !!turn || !selected} onClick={refreshMessages}>
-              <RefreshCw size={17} className={reading && !turn ? "motion-safe:animate-spin" : ""} />
+              disabled={reading || replying || !selected} onClick={refreshMessages}>
+              <RefreshCw size={17} className={reading && !replying ? "motion-safe:animate-spin" : ""} />
             </Button>
           </div>
         </header>
@@ -582,23 +653,34 @@ export function ChatPage({ api, live, active, notify }: {
             {!selected && !!sessions.error && <div className="mobile-session-error">
               <Trouble retry={() => void sessions.refresh()}>{errorText(sessions.error, "读取对话列表失败。")}</Trouble>
             </div>}
-            {selected && !messages && !turn && !failedRead && <Busy>正在载入消息</Busy>}
-            {selected && !!messages && !messages.length && !turn && !failedRead && (
+            {selected && !messages && !replying && !failedRead && <Busy>正在载入消息</Busy>}
+            {selected && !!messages && !messages.length && !replying && !failedRead && !sendNotes.length && (
               <EmptyState icon={<Mark className="chat-empty-mark" />} title="开始对话">发送消息或添加附件。</EmptyState>
             )}
             {!selected && !!available && !available.length && <EmptyState icon={<MessageSquare size={22} />} title="暂无对话" />}
             {!!messages?.length && <MessageDays items={messages} api={api}
-              onPickChoice={(option) => void send(option, false)} sending={!!turn} />}
-            {turn && sessionId !== undefined && <>
-              <Message item={toOutgoing(turn, sessionId)} api={api} optimistic />
-              <div className="thinking-row" role="status"><Mark className="message-avatar" />
+              onPickChoice={(option) => void send(option, false)} pending={pending} />}
+            {sendNotes.map((note) => (
+              <div className="chat-send-note" key={note.id}>
+                <Trouble>
+                  {note.message}
+                  {note.draft?.text && <span className="send-note-draft">{note.draft.text}</span>}
+                  {!!note.draft?.files.length && (
+                    <span className="send-note-draft">{note.draft.files.map((file) => file.name).join("、")}</span>
+                  )}
+                </Trouble>
+                {note.draft && <Button size="sm" variant="ghost" onClick={() => restoreDraft(note)}>取回草稿</Button>}
+              </div>
+            ))}
+            {replying && (
+              <div className="thinking-row" aria-hidden="true"><Mark className="message-avatar" />
                 <ThinkingShimmer>正在等待 Muse 回复…</ThinkingShimmer>
               </div>
-            </>}
+            )}
           </div>
         </div>
-        <Composer key={key} draft={draft} update={updateDraft} send={(text) => void send(text)} sending={!!turn}
-          disabled={!selected} feedback={sendNotes[key] && <Trouble>{sendNotes[key]}</Trouble>} />
+        <Composer key={key} draft={draft} update={updateDraft} send={(text) => void send(text)} replying={replying}
+          disabled={!selected} />
       </section>
     </div>
   );

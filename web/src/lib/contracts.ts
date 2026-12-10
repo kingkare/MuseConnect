@@ -106,6 +106,7 @@ export interface SettingsView {
     tts_custom_body: string;
   };
   muse: {
+    interject_enabled: boolean;
     watch_interval_sec: number;
     reply_timeout_sec: number;
     reply_quiet_sec: number;
@@ -569,7 +570,10 @@ export interface MuseReply {
   commentaries: string[];
   last_seq: number;
   timed_out: boolean;
+  interjected?: boolean;
 }
+
+export type ChatSendResponse = { reply: MuseReply; interjected?: boolean };
 
 export interface ApprovalChoice {
   id: string;

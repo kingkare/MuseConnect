@@ -47,7 +47,13 @@ from muse_connect.models import (
     VoiceMode,
     utc_now,
 )
-from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError, MuseGatewayError
+from muse_connect.muse.base import (
+    MuseAuthError,
+    MuseClient,
+    MuseError,
+    MuseGatewayError,
+    interjection_scope,
+)
 from muse_connect.proxy import (
     ALL_PROXY_SCOPES,
     ProxyManager,
@@ -331,6 +337,26 @@ class MessageRouter:
             )
 
         lock = self._conversation_locks.setdefault(key, asyncio.Lock())
+        prepared = None
+        if (
+            self.settings.muse_interject_enabled
+            and lock.locked()
+            and not command
+            and "callback_query" not in message.raw
+        ):
+            current = await self.store.get_binding(key)
+            if current is not None and (
+                (is_admin and not is_group) or not await self._needs_side_chat(current)
+            ):
+                prepared = await self._prepare_inbound(adapter, message)
+                if prepared is None:
+                    return False
+                text, attachments = prepared
+                if await self._interject_muse(
+                    text, current.muse_session_id, attachments or None, message.channel, key
+                ):
+                    return True
+
         async with lock:
             binding = await self.store.get_binding(key)
             if command == "/info":
@@ -411,7 +437,7 @@ class MessageRouter:
                 return await self._handle_command(
                     adapter, message, binding, is_admin, command, argument
                 )
-            return await self._relay(adapter, message, binding)
+            return await self._relay(adapter, message, binding, prepared=prepared)
 
     async def _needs_side_chat(self, binding: SessionBinding) -> bool:
         if binding.muse_session_id is None:
@@ -887,9 +913,9 @@ class MessageRouter:
         except Exception:
             return None
 
-    async def _relay(
-        self, adapter: ChannelAdapter, message: InboundMessage, binding: SessionBinding
-    ) -> bool:
+    async def _prepare_inbound(
+        self, adapter: ChannelAdapter, message: InboundMessage
+    ) -> tuple[str, list[Attachment]] | None:
         text = message.text
         attachments = message.attachments
         voice = [a for a in attachments if a.kind in _AUDIO_KINDS]
@@ -902,7 +928,7 @@ class MessageRouter:
                     message,
                     "语音转写尚未启用。请配置 STT_API_BASE_URL 和 STT_API_KEY，或改发文字。",
                 )
-                return False
+                return None
             try:
                 transcripts = [
                     await self.stt.transcribe(Path(a.local_path)) for a in voice if a.local_path
@@ -917,15 +943,29 @@ class MessageRouter:
                     level="warn", kind="media", title="语音转写失败", channel=message.channel.value
                 )
                 await self._say(adapter, message, "语音转写失败，请重发语音或改发文字。")
-                return False
+                return None
             text = "\n".join(part for part in (text.strip(), f"[语音转写] {transcript}") if part)
             attachments = [a for a in attachments if a not in voice]
         if quoted := message.reply_to_text.strip():
             sender = message.reply_to_sender.strip() or "原消息"
             text = f"[引用 {sender}]: {quoted[:500]}\n\n{text}"
         if not text.strip() and not attachments:
-            return False
+            return None
+        return text, attachments
 
+    async def _relay(
+        self,
+        adapter: ChannelAdapter,
+        message: InboundMessage,
+        binding: SessionBinding,
+        *,
+        prepared: tuple[str, list[Attachment]] | None = None,
+    ) -> bool:
+        if prepared is None:
+            prepared = await self._prepare_inbound(adapter, message)
+            if prepared is None:
+                return False
+        text, attachments = prepared
         progress_id = await self._typing_and_progress(adapter, message)
         last_edit = float("-inf")
         last_detail = ""
@@ -980,6 +1020,7 @@ class MessageRouter:
                     message.channel,
                     on_progress,
                     message=message,
+                    origin=binding.conversation_key,
                 )
             finally:
                 if flush_task is not None:
@@ -992,8 +1033,35 @@ class MessageRouter:
                     await adapter.delete_message(message.chat_id, progress_id)
             raise
 
-        outbound = list(reply.attachments)
-        reply_text = reply.text
+        messages = []
+        if adapter.split_assistant_messages:
+            messages = sorted(
+                (
+                    item for item in [*reply.messages, *reply.commentary_messages]
+                    if item.role == "assistant"
+                ),
+                key=lambda item: item.seq,
+            )
+        last_index = next(
+            (i for i in reversed(range(len(messages))) if not messages[i].is_commentary), None
+        )
+        if last_index is None:
+            last_answer = MuseMessage(
+                text=reply.text, attachments=reply.attachments, choices=reply.choices
+            )
+            messages.append(last_answer)
+        else:
+            # Retain reply-level output for clients that don't attach it to a specific bubble.
+            last_answer = messages[last_index].model_copy()
+            attachments_in_messages = [file for item in messages for file in item.attachments]
+            last_answer.attachments = [
+                *last_answer.attachments,
+                *(file for file in reply.attachments if file not in attachments_in_messages),
+            ]
+            if not any(item.choices for item in messages if not item.is_commentary):
+                last_answer.choices = reply.choices
+            messages[last_index] = last_answer
+
         ok = not reply.timed_out
         if (
             self.tts is not None
@@ -1006,7 +1074,7 @@ class MessageRouter:
             fmt = "ogg" if message.channel == ChannelType.TELEGRAM else "mp3"
             try:
                 path = await self.tts.synthesize(reply.text, self.settings.media_dir, fmt=fmt)
-                outbound.append(
+                last_answer.attachments.append(
                     Attachment(
                         kind=AttachmentKind.VOICE,
                         filename=path.name,
@@ -1018,7 +1086,7 @@ class MessageRouter:
                 )
             except ProxyRequiredError as exc:
                 await self._record_proxy_block(exc, message.channel)
-                reply_text += f"\n\n语音合成：{exc}"
+                last_answer.text += f"\n\n语音合成：{exc}"
                 ok = False
             except TTSAuthError as exc:
                 await self.store.record_activity(
@@ -1029,7 +1097,7 @@ class MessageRouter:
                     channel=message.channel.value,
                     metadata={"provider": exc.provider, "status_code": exc.status_code},
                 )
-                reply_text += f"\n\n语音合成：{exc}"
+                last_answer.text += f"\n\n语音合成：{exc}"
                 ok = False
             except TTSError as exc:
                 await self.store.record_activity(
@@ -1044,22 +1112,28 @@ class MessageRouter:
                 await self.store.record_activity(
                     level="warn", kind="media", title="语音合成失败", channel=message.channel.value
                 )
-        if not reply_text.strip() and not outbound and not reply.choices:
-            reply_text = (
+        if not last_answer.text.strip() and not last_answer.attachments and not last_answer.choices:
+            last_answer.text = (
                 "Muse 回复超时，请稍后查看会话。" if reply.timed_out else "Muse 暂未返回内容。"
             )
-        reply_text, choice_buttons = self._format_choices_for_channel(
-            message.channel, binding.conversation_key, reply_text, reply.choices
-        )
-        delivered = await self._say(
-            adapter,
-            message,
-            reply_text,
-            attachments=outbound,
-            progress_id=progress_id,
-            buttons=choice_buttons,
-        )
-        return delivered and ok
+        for item in messages:
+            reply_text, choice_buttons = self._format_choices_for_channel(
+                message.channel,
+                binding.conversation_key,
+                item.text,
+                None if item.is_commentary else item.choices,
+            )
+            if not await self._say(
+                adapter,
+                message,
+                reply_text,
+                attachments=item.attachments,
+                progress_id=progress_id,
+                buttons=choice_buttons,
+            ):
+                return False
+            progress_id = None
+        return ok
 
     def _format_choices_for_channel(
         self,
@@ -1234,13 +1308,19 @@ class MessageRouter:
         on_progress: Callable[[str], Awaitable[None]] | None = None,
         *,
         message: InboundMessage | None = None,
+        origin: str | None = None,
     ) -> MuseReply:
         async def send_and_attribute() -> MuseReply:
-            reply = await self.muse.send_message(
-                text, session_id=session_id, attachments=attachments, on_progress=on_progress
-            )
-            seqs = {message.seq for message in reply.messages if message.role == "assistant"}
-            if session_id is None:
+            with interjection_scope(origin):
+                reply = await self.muse.send_message(
+                    text, session_id=session_id, attachments=attachments, on_progress=on_progress
+                )
+            seqs = {
+                item.seq
+                for item in [*reply.messages, *reply.commentary_messages]
+                if item.role == "assistant" and item.seq > 0
+            }
+            if session_id is None and reply.last_seq:
                 seqs.add(reply.last_seq)
             prefix = "main" if session_id is None else f"session:{session_id}"
             for seq in sorted(seqs):
@@ -1311,14 +1391,43 @@ class MessageRouter:
             return PollEventsResult(messages=[], safe_cursor=after_seq)
         return result
 
+    async def _interject_muse(
+        self,
+        text: str,
+        session_id: str | None,
+        attachments: list[Attachment] | None,
+        channel: ChannelType,
+        origin: str,
+    ) -> bool:
+        if not self.settings.muse_interject_enabled:
+            return False
+        with interjection_scope(origin):
+            if not await self.muse.interject(text, session_id=session_id, attachments=attachments):
+                return False
+        await self.store.record_activity(
+            level="success",
+            kind="message",
+            title="已插话",
+            channel=channel.value,
+            session_id=session_id,
+        )
+        return True
+
     async def send_from_web(
         self,
         text: str,
         *,
         session_id: str | None = None,
         attachments: list[Attachment] | None = None,
+        interject: bool = False,
     ) -> MuseReply:
-        return await self._send_to_muse(text, session_id, attachments, ChannelType.WEB)
+        session_id = session_id or None
+        origin = ChannelType.WEB.value if interject else None
+        if origin and await self._interject_muse(
+            text, session_id, attachments, ChannelType.WEB, origin
+        ):
+            return MuseReply(session_id=session_id, interjected=True)
+        return await self._send_to_muse(text, session_id, attachments, ChannelType.WEB, origin=origin)
 
     async def decide_approval(
         self, approval_id: str, decision: str, *, channel: ChannelType

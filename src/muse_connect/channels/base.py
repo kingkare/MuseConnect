@@ -24,6 +24,7 @@ class ChannelAdapter(ABC):
     """Base interface implemented by every IM channel (QQ, Telegram, etc.)."""
 
     channel_type: ChannelType
+    split_assistant_messages: bool = False
 
     def __init__(self) -> None:
         self._handler: InboundHandler | None = None

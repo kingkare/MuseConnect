@@ -74,6 +74,7 @@ class Settings(BaseSettings):
     muse_reply_timeout_sec: float = Field(default=240.0, alias="MUSE_REPLY_TIMEOUT_SEC")
     muse_reply_quiet_sec: float = Field(default=1.5, alias="MUSE_REPLY_QUIET_SEC")
     muse_media_quiet_sec: float = Field(default=15.0, alias="MUSE_MEDIA_QUIET_SEC")
+    muse_interject_enabled: bool = Field(default=True, alias="MUSE_INTERJECT_ENABLED")
 
     # Proactive push
     proactive_push_enabled: bool = Field(default=True, alias="PROACTIVE_PUSH_ENABLED")

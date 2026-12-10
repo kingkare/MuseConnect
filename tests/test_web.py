@@ -327,7 +327,9 @@ def test_chat_send_json_and_main_chat_dedup(web: tuple[TestClient, AppContext]) 
         "/api/chat/send", headers=_HEADERS, json={"text": "你好", "session_id": None}
     )
     assert response.status_code == 200
-    reply = response.json()["reply"]
+    payload = response.json()
+    assert payload.keys() == {"reply", "interjected"} and payload["interjected"] is False
+    reply = payload["reply"]
     assert set(reply) == {
         "session_id",
         "text",
@@ -337,12 +339,14 @@ def test_chat_send_json_and_main_chat_dedup(web: tuple[TestClient, AppContext]) 
         "commentaries",
         "last_seq",
         "timed_out",
+        "interjected",
     }
     assert reply["session_id"] is None and reply["text"] == context.muse.reply_text
     assert (
         reply["commentaries"] == ["正在查找资料"]
         and reply["last_seq"] == 14
         and reply["timed_out"] is False
+        and reply["interjected"] is False
     )
     assert context.muse.sends == [("你好", None, [])]
     assert client.portal is not None

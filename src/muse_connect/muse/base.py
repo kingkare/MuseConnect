@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from muse_connect.models import (
@@ -38,6 +40,17 @@ class MuseGatewayError(MuseError):
 
 
 ProgressCallback = Callable[[str], Awaitable[None]]
+# A Muse session can be shared by multiple IM chats, web, ACP and the compat API.
+interjection_origin: ContextVar[str | None] = ContextVar("interjection_origin", default=None)
+
+
+@contextmanager
+def interjection_scope(origin: str | None) -> Iterator[None]:
+    token = interjection_origin.set(origin)
+    try:
+        yield
+    finally:
+        interjection_origin.reset(token)
 
 
 class MuseClient(ABC):
@@ -81,6 +94,16 @@ class MuseClient(ABC):
         on_progress: ProgressCallback | None = None,
     ) -> MuseReply:
         """Send text + optional attachments and wait for the complete reply + generated media."""
+
+    async def interject(
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        attachments: list[Attachment] | None = None,
+    ) -> bool:
+        """Send into the current turn; return False if no message was sent."""
+        return False
 
     @abstractmethod
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:

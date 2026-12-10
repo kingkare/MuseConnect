@@ -133,6 +133,7 @@ def test_get_settings_contract_masks_every_configured_secret(runtime) -> None:
     assert view["channels"]["feishu"]["webhook_path"] == "/webhooks/feishu"
     assert view["channels"]["feishu"]["has_app_secret"] is True
     assert view["channels"]["feishu"]["app_secret"] == SECRET_MASK
+    assert view["muse"]["interject_enabled"] is True
     assert view["voice"]["has_stt_api_key"] is True
     assert view["voice"]["stt_api_key"] == SECRET_MASK
     assert view["voice"]["tts_api_key"] == SECRET_MASK and view["voice"]["has_tts_api_key"]
@@ -155,7 +156,11 @@ def test_put_settings_applies_voice_muse_acp_and_channel_fields(runtime, monkeyp
                 "tts_rate": "+10%",
                 "tts_default_mode": "off",
             },
-            "muse": {"watch_interval_sec": 4.5, "reply_timeout_sec": 90},
+            "muse": {
+                "watch_interval_sec": 4.5,
+                "reply_timeout_sec": 90,
+                "interject_enabled": False,
+            },
             "acp": {"enabled": False, "approval_mode": "read_only"},
         },
     )
@@ -170,6 +175,8 @@ def test_put_settings_applies_voice_muse_acp_and_channel_fields(runtime, monkeyp
     assert context.settings.stt_api_key == _STT_KEY
     assert context.settings.feishu_app_secret == _FEISHU_SECRET
     assert context.settings.muse_reply_timeout_sec == 90
+    assert context.settings.muse_interject_enabled is False
+    assert response.json()["settings"]["muse"]["interject_enabled"] is False
     assert context.watcher.poll_interval == 4.5
     wake.assert_called_once_with()
     media = client.get("/api/status").json()["media"]

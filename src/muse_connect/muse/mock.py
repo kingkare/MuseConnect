@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from muse_connect.config import Settings
 from muse_connect.models import (
@@ -36,7 +37,13 @@ from muse_connect.models import (
     PollEventsResult,
     utc_now,
 )
-from muse_connect.muse.base import MuseAuthError, MuseClient, MuseGatewayError, ProgressCallback
+from muse_connect.muse.base import (
+    MuseAuthError,
+    MuseClient,
+    MuseGatewayError,
+    ProgressCallback,
+    interjection_origin,
+)
 from muse_connect.muse.media import _save_media
 
 
@@ -88,6 +95,8 @@ class MockMuseGateway(MuseClient):
             demo_session_id: MuseSession(session_id=demo_session_id, title="项目调研"),
         }
         self._histories: dict[str | None, list[MuseMessage]] = {sid: [] for sid in self._sessions}
+        self._send_locks: WeakValueDictionary[str | None, asyncio.Lock] = WeakValueDictionary()
+        self._turns: dict[str | None, tuple[str | None, list[MuseMessage]]] = {}
         self._approvals: dict[str, ApprovalRequest] = {}
         self._uploaded_files: list[MuseFileInfo] = []
         self._add_message(
@@ -174,15 +183,57 @@ class MockMuseGateway(MuseClient):
         on_progress: ProgressCallback | None = None,
     ) -> MuseReply:
         sid = self._require_session(session_id)
-        previous = next(
-            (msg.text for msg in reversed(self._histories[sid]) if msg.role == "user"), ""
-        )
-        self._add_message(sid, role="user", text=text, attachments=attachments or [])
-        commentary = "正在检索与整理结果…"
-        self._add_message(sid, role="assistant", text=commentary, is_commentary=True)
-        if on_progress:
-            await on_progress(commentary)
+        lock = self._send_locks.get(sid)
+        if lock is None:
+            lock = self._send_locks[sid] = asyncio.Lock()
+        async with lock:
+            previous = next(
+                (msg.text for msg in reversed(self._histories[sid]) if msg.role == "user"), ""
+            )
+            prompts = [self._add_message(sid, "user", text, attachments=attachments)]
+            self._turns[sid] = interjection_origin.get(), prompts
+            try:
+                commentary = "正在检索与整理结果…"
+                bubble = self._add_message(sid, "assistant", commentary, is_commentary=True)
+                if on_progress:
+                    await on_progress(commentary)
+                replies = []
+                # Interjections append to prompts while the simulated work yields.
+                for prompt in prompts:
+                    replies.append(await self._answer(sid, prompt, previous))
+                    previous = prompt.text
+            finally:
+                del self._turns[sid]
 
+        return MuseReply(
+            session_id=sid,
+            text="\n\n".join(reply.text for reply in replies),
+            messages=replies,
+            attachments=[file for reply in replies for file in reply.attachments],
+            choices=[choice for reply in replies for choice in reply.choices],
+            commentaries=[commentary],
+            commentary_messages=[bubble],
+            last_seq=replies[-1].seq,
+        ).model_copy(deep=True)
+
+    async def interject(
+        self,
+        text: str,
+        *,
+        session_id: str | None = None,
+        attachments: list[Attachment] | None = None,
+    ) -> bool:
+        turn = self._turns.get(session_id or None)
+        if turn is None or turn[0] != interjection_origin.get():
+            return False
+        turn[1].append(self._add_message(session_id or None, "user", text, attachments=attachments))
+        return True
+
+    async def _answer(
+        self, sid: str | None, message: MuseMessage, previous: str
+    ) -> MuseMessage:
+        text = message.text
+        attachments = message.attachments
         prompt = text.casefold()
         output: list[Attachment] = []
         lines = [
@@ -226,18 +277,9 @@ class MockMuseGateway(MuseClient):
             lines.append("请直接点击下方选项确认。")
         if len(lines) == 1:
             lines.append("我可以先列要点，再整理成一份可核对的行动清单。")
-        reply = self._add_message(
+        return self._add_message(
             sid, role="assistant", text="\n\n".join(lines), attachments=output, choices=choices
         )
-        return MuseReply(
-            session_id=sid,
-            text=reply.text,
-            messages=[reply],
-            attachments=output,
-            choices=reply.choices,
-            commentaries=[commentary],
-            last_seq=reply.seq,
-        ).model_copy(deep=True)
 
     def enqueue_proactive_message(
         self, text: str, *, choices: list[MuseChoiceGroup] | None = None

@@ -645,7 +645,7 @@ def create_app(
             raise _acp_gateway_error(exc) from None
         finally:
             acp_busy.discard(session_id)
-        return {"reply": reply.model_dump(mode="json")}
+        return {"reply": reply.model_dump(mode="json", exclude={"interjected"})}
 
     @api.delete("/acp/sessions/{session_id}")
     async def delete_acp_session(session_id: str) -> dict[str, Any]:
@@ -951,8 +951,12 @@ def create_app(
             body.text,
             session_id=body.session_id or None,
             attachments=attachments or None,
+            interject=settings.muse_interject_enabled,
         )
-        return {"reply": _reply_json(reply, settings.media_dir.resolve())}
+        return {
+            "reply": _reply_json(reply, settings.media_dir.resolve()),
+            "interjected": reply.interjected,
+        }
 
     @api.get("/approvals")
     async def approvals() -> dict[str, Any]:

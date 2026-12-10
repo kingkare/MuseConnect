@@ -143,8 +143,10 @@ class MuseReply(BaseModel):
     attachments: list[Attachment] = Field(default_factory=list)
     choices: list[MuseChoiceGroup] = Field(default_factory=list)
     commentaries: list[str] = Field(default_factory=list)
+    commentary_messages: list[MuseMessage] = Field(default_factory=list, exclude=True)
     last_seq: int = 0
     timed_out: bool = False
+    interjected: bool = False
 
 
 class ApprovalChoice(BaseModel):

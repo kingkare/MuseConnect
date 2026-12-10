@@ -1,7 +1,7 @@
 import type {
-  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, CompatCleanupResponse, CompatStatus,
+  AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, ChatSendResponse, CompatCleanupResponse, CompatStatus,
   GatewayStatus, Health, InfoOverview, MuseActivityInfo,
-  MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage, MuseReply,
+  MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
   MuseSearchHit, MuseSession, MuseTaskInfo, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
   PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, SettingsUpdateResponse,
   SettingsView, Status, TelegramSyncCommandsResponse, TTSTestResponse, UpdateCheckResult,
@@ -108,12 +108,12 @@ export function createApi(token: string) {
       return (await get<{ session_id: SessionId; messages: MuseMessage[] }>(`/api/chats/messages?${query}`, signal)).messages;
     },
     send: (text: string, session_id: SessionId, files: File[]) => {
-      if (!files.length) return post<{ reply: MuseReply }>("/api/chat/send", { text, session_id });
+      if (!files.length) return post<ChatSendResponse>("/api/chat/send", { text, session_id });
       const body = new FormData();
       body.set("text", text);
       body.set("session_id", session_id ?? "");
       for (const file of files) body.append("files", file);
-      return request<{ reply: MuseReply }>("/api/chat/send", token, { method: "POST", body });
+      return request<ChatSendResponse>("/api/chat/send", token, { method: "POST", body });
     },
     approvals: async (signal?: AbortSignal) => (await get<{ approvals: ApprovalRequest[] }>("/api/approvals", signal)).approvals,
     decide: (id: string, decision: string) =>

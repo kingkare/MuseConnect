@@ -83,7 +83,12 @@ _SECTION_FIELDS = {
         )
     },
     "muse": _prefixed(
-        "muse", "watch_interval_sec", "reply_timeout_sec", "reply_quiet_sec", "media_quiet_sec"
+        "muse",
+        "watch_interval_sec",
+        "reply_timeout_sec",
+        "reply_quiet_sec",
+        "media_quiet_sec",
+        "interject_enabled",
     ),
     "acp": _prefixed(
         "acp",
