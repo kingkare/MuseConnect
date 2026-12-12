@@ -21,6 +21,7 @@ from muse_connect.models import (
     AttachmentKind,
     ChannelType,
     ChatScope,
+    MuseFileInfo,
     MuseOverviewInfo,
     SessionBinding,
 )
@@ -479,6 +480,20 @@ async def info_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIte
         await store.close()
 
 
+async def test_info_preserves_literal_session_and_file_names(info_chat: _InfoChat, monkeypatch):
+    name = "项目-_甲期_-**纪要**"
+    filenames = ["muse-mock-image-_k80fag_.png", "报告-**终版**.pdf", "会议[记录]_`8`.txt"]
+    monkeypatch.setattr(
+        info_chat.muse, "list_session_files",
+        AsyncMock(return_value=[MuseFileInfo(filename=filename) for filename in filenames]),
+    )
+    response = await info_chat.ask("/info files")
+    assert response.splitlines()[1:] == [f"{i}. {f}" for i, f in enumerate(filenames, 1)]
+    await info_chat.muse.update_session("mock-research", "rename", name)
+    for command in ("/chats", "/open mock-research", "/info session", "/help"):
+        assert name in await info_chat.ask(command)
+
+
 async def test_admin_private_info_commands_and_aliases(info_chat: _InfoChat):
     assert "项目调研" in await info_chat.ask("/open mock-research")
     reply = await info_chat.muse.send_message("画一张发布清单插图", session_id="mock-research")
@@ -780,6 +795,142 @@ def test_info_api_search_and_file_queries_use_the_requested_session(info_api):
     assert hit["session_id"] == "mock-research"
     assert set(hit) == {"session_id", "session_title", "seq", "role", "snippet", "created_at"}
     assert "Release" in hit["snippet"]
+
+
+def test_console_session_management_preserves_history_and_active_list(info_api):
+    client, context = info_api
+    sid = "mock-research"
+    path = "/api/chats/action"
+
+    def update(action, **fields):
+        response = client.post(
+            path, headers=_HEADERS, json={"session_id": sid, "action": action, **fields}
+        )
+        assert response.status_code == 200, response.text
+        return next(row for row in response.json()["sessions"] if row["session_id"] == sid)
+
+    history = f"/api/chats/messages?session_id={sid}"
+    original = client.get(history, headers=_HEADERS).json()["messages"]
+    assert update("rename", title="  项目评审  ")["title"] == "项目评审"
+    assert update("pin")["pinned"]
+    assert not update("unpin")["pinned"]
+    assert update("archive")["archived"]
+    active = client.get("/api/chats", headers=_HEADERS).json()["sessions"]
+    assert len(active) == 1 and active[0]["is_main"]
+    all_rows = client.get("/api/chats?include_archived=true", headers=_HEADERS).json()["sessions"]
+    assert all_rows[1]["archived"] and all_rows[1]["title"] == "项目评审"
+    stale_send = client.post(
+        "/api/chat/send", headers=_HEADERS, json={"session_id": sid, "text": "另一窗口发来"}
+    )
+    assert stale_send.status_code == 409
+    media_dir = context.settings.media_dir
+    before = list(media_dir.glob("*"))
+    attachment = client.post(
+        "/api/chat/send", headers=_HEADERS, data={"session_id": sid},
+        files={"files": ("draft.txt", b"not sent", "text/plain")},
+    )
+    assert attachment.status_code == 409 and list(media_dir.glob("*")) == before
+    assert client.get(history, headers=_HEADERS).json()["messages"] == original
+    for action in ("pin", "rename", "archive"):
+        body = {"session_id": sid, "action": action, "title": "无效操作"}
+        assert client.post(path, headers=_HEADERS, json=body).status_code == 409
+    assert not update("unarchive")["archived"]
+    restored = client.get("/api/chats", headers=_HEADERS).json()["sessions"]
+    assert restored == [*active, {**all_rows[1], "archived": False}]
+    events = client.get("/api/activities", headers=_HEADERS).json()["activities"]
+    session_events = [event for event in events if event["kind"] == "session"]
+    assert len(session_events) == 5 and all(event["session_id"] == sid for event in session_events)
+
+
+def test_archive_rejects_active_acp_and_compat_sessions(info_api):
+    client, _ = info_api
+    acp = client.post("/api/acp/sessions", headers=_HEADERS, json={"title": "开发"})
+    assert acp.status_code == 200
+    reply = client.post(
+        "/v1/chat/completions", headers=_HEADERS,
+        json={"model": "muse", "messages": [{"role": "user", "content": "测试"}]},
+    )
+    assert reply.status_code == 200
+    compat = client.get("/api/compat/status", headers=_HEADERS).json()["sessions"]
+    for sid in [acp.json()["session"]["session_id"], compat[0]["session_id"]]:
+        result = client.post(
+            "/api/chats/action", headers=_HEADERS, json={"session_id": sid, "action": "archive"}
+        )
+        assert result.status_code == 409
+        assert "ACP 或 API" in result.json()["detail"]
+
+
+def test_chat_action_guards_and_unconfirmed_write(info_api, monkeypatch):
+    client, context = info_api
+    path = "/api/chats/action"
+    sid = "mock-research"
+    body = {"session_id": sid, "action": "archive"}
+    assert client.post(path, json=body).status_code == 401
+    for override, status in [
+        ({"session_id": ""}, 400),
+        ({"session_id": "unknown"}, 404),
+        ({"action": "rename", "title": "  "}, 400),
+        ({"action": "unarchive"}, 409),
+        ({"action": "delete"}, 422),
+    ]:
+        assert client.post(path, headers=_HEADERS, json=body | override).status_code == status
+    with monkeypatch.context() as patch:
+        patch.setattr(context.router, "session_busy", lambda _sid: True)
+        assert client.post(path, headers=_HEADERS, json=body).status_code == 409
+    assert client.portal is not None
+    binding = SessionBinding(
+        conversation_key="qq:private:10",
+        channel=ChannelType.QQ,
+        chat_id="10",
+        scope=ChatScope.PRIVATE,
+        muse_session_id=sid,
+    )
+    client.portal.call(context.store.upsert_binding, binding)
+    rename = {**body, "action": "rename", "title": "跨平台的新名称"}
+    assert client.post(path, headers=_HEADERS, json=rename).status_code == 200
+    linked = client.portal.call(context.store.get_binding, binding.conversation_key)
+    assert linked.muse_session_title == rename["title"] and linked.muse_session_id == sid
+    update = AsyncMock()
+    monkeypatch.setattr(context.muse, "update_session", update)
+    assert client.post(path, headers=_HEADERS, json=body).status_code == 409
+    update.assert_not_awaited()
+    response = client.post(path, headers=_HEADERS, json=body | {"action": "pin"})
+    assert response.status_code == 502
+    update.assert_awaited_once_with(sid, "pin", "")
+
+
+def test_history_cursor_pages_from_search_hit_without_crossing_sessions(info_api):
+    client, _ = info_api
+    for sid in ("mock-research", None, "mock-research"):
+        response = client.post(
+            "/api/chat/send", json={"session_id": sid, "text": "历史翻页"}, headers=_HEADERS
+        )
+        assert response.status_code == 200
+    path = "/api/chats/messages"
+    params = {"session_id": "mock-research"}
+    full = client.get(path, params=params, headers=_HEADERS).json()["messages"]
+    newest = client.get(path, params={**params, "limit": 3}, headers=_HEADERS).json()["messages"]
+    older = client.get(
+        path, params={**params, "before_seq": newest[0]["seq"]}, headers=_HEADERS
+    ).json()
+    assert older["session_id"] == "mock-research"
+    assert older["messages"] and older["messages"] + newest == full
+    assert all(row["session_id"] == "mock-research" for row in full)
+    hits = client.get(
+        "/api/info/search", params={**params, "q": "历史翻页"}, headers=_HEADERS
+    ).json()["hits"]
+    hit = hits[-1]
+    context = client.get(
+        path, params={**params, "before_seq": hit["seq"] + 4, "limit": 7}, headers=_HEADERS
+    )
+    assert any(
+        row["seq"] == hit["seq"] and row["text"] == hit["snippet"]
+        for row in context.json()["messages"]
+    )
+    assert client.get(path, params={"before_seq": 1}, headers=_HEADERS).json() == {
+        "session_id": None,
+        "messages": [],
+    }
 
 
 def test_info_api_validates_query_text_and_limits_before_calling_muse(info_api, monkeypatch):

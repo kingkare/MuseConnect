@@ -154,8 +154,24 @@ class MockMuseGateway(MuseClient):
         return await self.connect()
 
     async def list_sessions(self) -> list[MuseSession]:
-        sessions = sorted(self._sessions.values(), key=lambda s: (not s.is_main, -s.updated_at_ms))
+        return [session for session in await self.list_console_sessions() if not session.archived]
+
+    async def list_console_sessions(self) -> list[MuseSession]:
+        sessions = sorted(self._sessions.values(), key=lambda s: (not s.is_main, not s.pinned, -s.updated_at_ms))
         return [s.model_copy() for s in sessions]
+
+    async def update_session(self, session_id: str, action: str, title: str = "") -> None:
+        session = self._sessions[self._require_session(session_id)]
+        if session.is_main:
+            raise MuseGatewayError("主对话不支持该操作。")
+        if action == "rename":
+            session.title = title
+        elif action in {"pin", "unpin"}:
+            session.pinned = action == "pin"
+        elif action in {"archive", "unarchive"}:
+            session.archived = action == "archive"
+        else:
+            raise MuseGatewayError("无效的对话操作。")
 
     async def create_session(self, title: str = "") -> MuseSession:
         sid = f"mock-{uuid4().hex}"
@@ -171,7 +187,14 @@ class MockMuseGateway(MuseClient):
     async def get_history(
         self, session_id: str | None = None, limit: int = 20
     ) -> list[MuseMessage]:
+        return await self.get_history_before(session_id, limit, before_seq=None)
+
+    async def get_history_before(
+        self, session_id: str | None, limit: int, *, before_seq: int | None
+    ) -> list[MuseMessage]:
         history = self._histories[self._require_session(session_id)]
+        if before_seq is not None:
+            history = [msg for msg in history if msg.seq < before_seq]
         return [msg.model_copy(deep=True) for msg in history[-limit:]] if limit > 0 else []
 
     async def send_message(

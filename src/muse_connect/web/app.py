@@ -111,6 +111,12 @@ class _CreateChatRequest(BaseModel):
     title: str
 
 
+class _ChatActionRequest(BaseModel):
+    session_id: str
+    action: Literal["rename", "pin", "unpin", "archive", "unarchive"]
+    title: str = ""
+
+
 class _AcpPromptRequest(BaseModel):
     text: str = ""
     mode: SessionMode = "local_coding"
@@ -225,13 +231,20 @@ def _save_uploads(files: list[UploadFile], directory: Path) -> list[Attachment]:
     return attachments
 
 
-async def _read_send(request: Request, directory: Path) -> tuple[_SendRequest, list[Attachment]]:
+async def _read_send(request: Request, context: AppContext) -> tuple[_SendRequest, list[Attachment]]:
+    async def check_session(sid: str | None) -> None:
+        # A disconnected tab may have missed an archive. Check before storing files.
+        read_all = getattr(context.muse, "list_console_sessions", None)
+        if sid and read_all and any(s.session_id == sid and s.archived for s in await read_all()):
+            raise HTTPException(409, "该对话已归档，请先恢复对话。")
+
     content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
     try:
         if content_type == "application/json":
             body = _SendRequest.model_validate(await request.json())
             if not body.text.strip():
                 raise HTTPException(400, "请输入消息或添加附件。")
+            await check_session(body.session_id)
             return body, []
         if content_type == "multipart/form-data":
             async with request.form() as form:
@@ -243,6 +256,8 @@ async def _read_send(request: Request, directory: Path) -> tuple[_SendRequest, l
                     raise HTTPException(400, "请选择要上传的文件。")
                 if not body.text.strip() and not files:
                     raise HTTPException(400, "请输入消息或添加附件。")
+                await check_session(body.session_id)
+                directory = context.settings.media_dir
                 saved = await run_in_threadpool(_save_uploads, files, directory) if files else []
                 return body, saved
     except (ValidationError, ValueError) as exc:
@@ -922,22 +937,86 @@ def create_app(
         return {"ok": True, "gateway": gateway}
 
     @api.get("/chats")
-    async def chats() -> dict[str, Any]:
+    async def chats(include_archived: bool = False) -> dict[str, Any]:
+        read_all = getattr(context.muse, "list_console_sessions", None)
         return {
-            "sessions": await context.muse.list_sessions(),
+            "sessions": await read_all() if include_archived and read_all else await context.muse.list_sessions(),
             "bindings": await context.store.list_bindings(),
         }
 
     @api.post("/chats")
     async def create_chat(body: _CreateChatRequest) -> dict[str, Any]:
-        return {"session": await context.muse.create_session(body.title)}
+        session = await context.muse.create_session(body.title)
+        await context.store.record_activity(
+            kind="session", title="已新建侧边对话", channel="web", session_id=session.session_id
+        )
+        return {"session": session}
+
+    @api.post("/chats/action")
+    async def chat_action(body: _ChatActionRequest) -> dict[str, Any]:
+        read_all = getattr(context.muse, "list_console_sessions", None)
+        update = getattr(context.muse, "update_session", None)
+        if not read_all or not update:
+            raise HTTPException(501, "当前网关未提供会话管理。")
+        sid, action, title = body.session_id.strip(), body.action, body.title.strip()
+        if not sid:
+            raise HTTPException(400, "请选择侧边对话。")
+        if action == "rename" and not title:
+            raise HTTPException(400, "请填写对话名称。")
+        current = next((s for s in await read_all() if s.session_id == sid and not s.is_main), None)
+        if current is None:
+            raise HTTPException(404, "找不到该侧边对话。")
+        if current.archived != (action == "unarchive"):
+            raise HTTPException(409, "该对话的归档状态已变化，请刷新后再试。")
+        if action == "archive":
+            refresh_acp_threads()
+            if any(b.muse_session_id == sid for b in await context.store.list_bindings()):
+                raise HTTPException(409, "该对话仍绑定 IM 聊天，请先切换绑定。")
+            if sid in context.acp_threads or any(row["session_id"] == sid for row in await compat.sessions.visible()):
+                raise HTTPException(409, "该对话正由 ACP 或 API 使用，请先结束对应会话。")
+            if context.router.session_busy(sid):
+                raise HTTPException(409, "Muse 正在回复，请稍后归档。")
+
+        await update(sid, action, title)
+        # Read the upstream state instead of assuming that the write took effect.
+        sessions = await read_all()
+        saved = next((s for s in sessions if s.session_id == sid), None)
+        if not saved or not {
+            "rename": saved.title == title,
+            "pin": saved.pinned,
+            "unpin": not saved.pinned,
+            "archive": saved.archived,
+            "unarchive": not saved.archived,
+        }[action]:
+            raise HTTPException(502, "暂未确认更新结果，请刷新对话列表。")
+        if action in {"rename", "archive", "unarchive"}:
+            await context.router.sync_console_session(saved)
+        label = {
+            "rename": "对话已重命名",
+            "pin": "对话已置顶",
+            "unpin": "对话已取消置顶",
+            "archive": "对话已归档",
+            "unarchive": "对话已恢复",
+        }[action]
+        await context.store.record_activity(
+            kind="session", title=label, channel="web", session_id=sid
+        )
+        return {"sessions": sessions}
 
     @api.get("/chats/messages")
     async def messages(
-        session_id: str | None = None, limit: int = Query(40, ge=1)
+        session_id: str | None = None,
+        limit: int = Query(40, ge=1),
+        before_seq: int | None = Query(None, ge=1),
     ) -> dict[str, Any]:
         session_id = session_id or None
-        history = await context.muse.get_history(session_id=session_id, limit=limit)
+        if before_seq is None:
+            history = await context.muse.get_history(session_id=session_id, limit=limit)
+        else:
+            read_before = getattr(context.muse, "get_history_before", None)
+            if read_before is None:
+                raise HTTPException(501, "当前网关未提供历史消息分页。")
+            history = await read_before(session_id, limit, before_seq=before_seq)
         media_dir = settings.media_dir.resolve()
         return {
             "session_id": session_id,
@@ -946,7 +1025,7 @@ def create_app(
 
     @api.post("/chat/send")
     async def send_chat(request: Request) -> dict[str, Any]:
-        body, attachments = await _read_send(request, settings.media_dir)
+        body, attachments = await _read_send(request, context)
         reply = await context.router.send_from_web(
             body.text,
             session_id=body.session_id or None,

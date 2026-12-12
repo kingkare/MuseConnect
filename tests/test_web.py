@@ -321,6 +321,21 @@ def test_history_uses_exact_session_limit_and_public_attachment_fields(
     assert context.muse.history_queries == [(None, 40), (None, 3), ("side-a", 2)]
 
 
+def test_history_cursor_requires_auth_and_paging_support(
+    web: tuple[TestClient, AppContext],
+) -> None:
+    client, context = web
+    url = "/api/chats/messages?before_seq=17"
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers=_HEADERS).status_code == 501
+    for invalid in ("0", "-1", "abc"):
+        assert (
+            client.get(f"/api/chats/messages?before_seq={invalid}", headers=_HEADERS).status_code
+            == 422
+        )
+    assert not context.muse.history_queries
+
+
 def test_chat_send_json_and_main_chat_dedup(web: tuple[TestClient, AppContext]) -> None:
     client, context = web
     response = client.post(

@@ -127,6 +127,7 @@ _THINKING = "Muse 正在思考…"
 _AUTH_ALERT = "Muse Cookie 已失效或未配置。请在 Web 控制台更新 hatch_sess。"
 _MUSE_FAILURE = "Muse 请求失败，请稍后重试或在 Web 控制台检查连接。"
 _PUSH_PREFIX = "[Muse 主动消息]"
+_LABEL_ESCAPES = str.maketrans({char: "\\" + char for char in "\\`*_[]~"})
 _PUSH_USAGE = (
     "/push on｜off · /push here [标签] · /push unbind\n"
     "/push mode all｜proactive · /push test [内容]"
@@ -151,6 +152,11 @@ def _uptime_text(started_at: datetime) -> str:
         if value
     ]
     return " ".join(parts[:2])
+
+
+def _literal_label(value: str) -> str:
+    """Protect literal names from Markdown parsing in channel message bodies."""
+    return value.translate(_LABEL_ESCAPES)
 
 
 def _info_list(label: str, rows: list[str]) -> str:
@@ -406,7 +412,7 @@ class MessageRouter:
                 )
             if command == "/new":
                 session = await self._new_side_chat(binding, argument)
-                return await self._say(adapter, message, f"已创建并绑定：{session.title}")
+                return await self._say(adapter, message, f"已创建并绑定：{_literal_label(session.title)}")
             if (is_group or not is_admin) and await self._needs_side_chat(binding):
                 label = "群聊" if is_group else "私聊"
                 title = f"{message.channel.value} {label} {message.chat_id}"
@@ -475,6 +481,27 @@ class MessageRouter:
         binding.muse_session_title = session.title
         await self.store.upsert_binding(binding)
 
+    def session_busy(self, session_id: str) -> bool:
+        return session_id in self._active_sessions
+
+    async def sync_console_session(self, session: MuseSession) -> None:
+        # Preserve the slot numbers already shown by /chats, including archived slots.
+        for snapshot in self._session_lists.values():
+            for index, previous in enumerate(snapshot):
+                if previous.session_id == session.session_id:
+                    snapshot[index] = session
+        if session.archived or not session.session_id:
+            return
+        for binding in await self.store.list_bindings():
+            if binding.muse_session_id != session.session_id or binding.muse_session_title == session.title:
+                continue
+            key = binding.conversation_key
+            async with self._conversation_locks.setdefault(key, asyncio.Lock()):
+                # The IM user may have switched conversations or voice mode while we waited.
+                current = await self.store.get_binding(key)
+                if current and current.muse_session_id == session.session_id:
+                    await self._bind(current, session)
+
     async def _new_side_chat(self, binding: SessionBinding, title: str) -> MuseSession:
         session = await self.muse.create_session(title)
         if not session.session_id:
@@ -512,7 +539,7 @@ class MessageRouter:
                         lines.append(f"/main 主对话 · /chats 会话列表 · {switch} 切换会话")
                 lines.extend(
                     (
-                        f"当前会话：{binding.muse_session_title}",
+                        f"当前会话：{_literal_label(binding.muse_session_title)}",
                         f"语音模式：{binding.voice_mode.value}",
                     )
                 )
@@ -525,9 +552,9 @@ class MessageRouter:
                 self._session_lists[binding.conversation_key] = sessions
                 response = (
                     "\n".join(
-                        f"{index}. {session.title}"
+                        f"{index}. {_literal_label(session.title)}"
                         + (
-                            f" [{session.session_id}]"
+                            f" [{_literal_label(session.session_id)}]"
                             if session.session_id is not None
                             else " · 主对话"
                         )
@@ -683,14 +710,14 @@ class MessageRouter:
                 ):
                     binding = None
             title = (
-                binding.muse_session_title
+                _literal_label(binding.muse_session_title)
                 if binding
                 else ("Main Chat" if admin_private else "未绑定")
             )
             voice_mode = binding.voice_mode if binding else self.settings.tts_default_mode
             session_id = binding.muse_session_id if binding else None
             if subcommand == "session":
-                identifier = session_id or ("主对话" if admin_private else "—")
+                identifier = _literal_label(session_id) if session_id else ("主对话" if admin_private else "—")
                 updated = binding.updated_at.isoformat(timespec="seconds") if binding else "—"
                 scope = "群聊" if message.scope == ChatScope.GROUP else "私聊"
                 is_admin = self._is_admin(message.channel, message.user_id)
@@ -703,7 +730,7 @@ class MessageRouter:
                 if not admin_private and session_id is None:
                     return "当前聊天尚未绑定会话。发送消息后可查询文件。"
                 files = await self.muse.list_session_files(session_id)
-                return _info_list("会话文件", [file.filename for file in files])
+                return _info_list("会话文件", [_literal_label(file.filename) for file in files])
 
             summary = f"MuseConnect v{__version__}\n当前会话：{title}\n语音模式：{voice_mode.value}"
             if not admin_private:
@@ -785,7 +812,7 @@ class MessageRouter:
                 return _info_list(
                     "搜索结果",
                     [
-                        f"{h.session_title or h.session_id or 'Main Chat'} · {h.snippet}"
+                        f"{_literal_label(h.session_title or h.session_id or 'Main Chat')} · {h.snippet}"
                         for h in hits
                     ],
                 )
@@ -879,12 +906,12 @@ class MessageRouter:
             if 1 <= index <= len(sessions)
             else next((s for s in sessions if s.session_id == argument), None)
         )
-        if session is None:
+        if session is None or session.archived:
             return "未找到该会话。发送 /chats 刷新列表。", False
         if session.session_id is not None:
             await self.store.set_kv(self._admin_link_key(binding, session.session_id), "1")
         await self._bind(binding, session)
-        return f"已切换到：{session.title}", True
+        return f"已切换到：{_literal_label(session.title)}", True
 
     async def _approve(
         self, adapter: ChannelAdapter, message: InboundMessage, argument: str
@@ -1717,7 +1744,7 @@ class MessageRouter:
         )
         text = message.text
         if config.include_source_prefix and text:
-            text = f"[Muse 子对话推送 · {binding.muse_session_title}]\n{text}"
+            text = f"[Muse 子对话推送 · {_literal_label(binding.muse_session_title)}]\n{text}"
         result = await self._deliver_push(
             [target], text, message.attachments, choices=message.choices
         )

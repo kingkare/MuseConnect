@@ -455,6 +455,21 @@ async def test_group_administrators_cannot_switch_to_other_chats(
     assert len(bindings) == 1 and bindings[0].muse_session_id == "created-1"
 
 
+async def test_console_archive_keeps_chat_numbers_stable_and_rejects_old_selection(
+    harness: Harness,
+) -> None:
+    await harness.router.handle_inbound(inbound("/chats"))
+    archived = MuseSession(session_id="side-a", title="项目甲", archived=True)
+    await harness.router.sync_console_session(archived)
+    await harness.router.handle_inbound(inbound("/thread 2"))
+    assert "未找到" in harness.qq.sent[-1].text
+    await harness.router.handle_inbound(inbound("/thread 3"))
+    assert "项目乙" in harness.qq.sent[-1].text
+    await harness.router.sync_console_session(MuseSession(session_id="side-a", title="恢复的项目"))
+    await harness.router.handle_inbound(inbound("/thread 2"))
+    assert "恢复的项目" in harness.qq.sent[-1].text
+
+
 async def test_admin_session_commands_follow_shown_order_and_preserve_voice(
     harness: Harness,
 ) -> None:

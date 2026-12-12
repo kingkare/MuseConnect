@@ -316,6 +316,9 @@ async def test_real_session_and_history_contract(settings, wire):
         (None, "主对话", True, True),
         ("side", "调研", False, False),
     ]
+    assert [(s.session_id, s.archived) for s in await gateway.list_console_sessions()] == [
+        (None, False), ("side", False), ("archived", True),
+    ]
     assert (await gateway.create_session("新对话")).model_dump()["session_id"] == "new-side"
     assert (
         call(
@@ -348,6 +351,69 @@ async def test_real_session_and_history_contract(settings, wire):
         call("chat.history", body={"limit": 3, "session_id": "side"}, timeout=None)
         in wire.call_json.call_args_list
     )
+
+
+async def test_console_session_operations_use_the_sdk_routes(settings, wire):
+    gateway = MuseGateway(settings)
+    wire.responses["session.rename"] = {}
+    await gateway.update_session("side", "rename", "新名称")
+    wire.call_json.assert_called_with(
+        "session.rename", body={"session_id": "side", "title": "新名称"}
+    )
+    for action in ("pin", "unpin", "archive", "unarchive"):
+        wire.responses[f"session.{action}"] = {"ok": True}
+        await gateway.update_session("side", action)
+        wire.call_json.assert_called_with(
+            f"session.{action}", body={"method": f"/api/session/{action}", "session_id": "side"}
+        )
+    wire.responses["session.pin"] = {"ok": False}
+    with pytest.raises(MuseGatewayError, match="拒绝"):
+        await gateway.update_session("side", "pin")
+    wire.call_json.reset_mock()
+    with pytest.raises(MuseGatewayError, match="无效"):
+        await gateway.update_session("side", "delete")
+    wire.call_json.assert_not_called()
+
+
+async def test_history_cursor_skips_non_messages_and_excludes_the_boundary(settings, wire):
+    gateway = MuseGateway(settings)
+    wire.histories["side"] = [
+        chat_event(11, "user", "第一条"),
+        chat_event(17, text="第二条"),
+        {"event_name": "other.event", "seq": 21},
+        chat_event(31, text="下一页起点"),
+    ]
+    history = await gateway.get_history_before("side", 2, before_seq=31)
+    assert [(m.session_id, m.seq) for m in history] == [("side", 11), ("side", 17)]
+    assert [
+        entry for entry in wire.call_json.call_args_list if entry.args[0] == "chat.history"
+    ] == [
+        call(
+            "chat.history", body={"session_id": "side", "limit": 2, "before_seq": 31}, timeout=None
+        ),
+        call(
+            "chat.history", body={"session_id": "side", "limit": 2, "before_seq": 17}, timeout=None
+        ),
+    ]
+    assert await gateway.get_history_before("side", 2, before_seq=11) == []
+
+
+async def test_search_maps_primary_chat_id_to_the_history_scope(settings, wire):
+    gateway = MuseGateway(settings)
+    wire.responses["chat.search"] = {
+        "hits": [
+            {
+                "session": {"session_id": "vm-primary", "is_primary": True},
+                "chat_event": chat_event(14, text="主对话"),
+            },
+            {
+                "session": {"session_id": "side", "is_thread": True},
+                "chat_event": chat_event(9, text="侧边对话"),
+            },
+        ]
+    }
+    hits = await gateway.search_messages("对话")
+    assert [(hit.session_id, hit.seq) for hit in hits] == [(None, 14), ("side", 9)]
 
 
 async def test_media_extraction_canonicalizes_resources_and_sanitizes_names(settings):

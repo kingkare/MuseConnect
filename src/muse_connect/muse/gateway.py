@@ -694,12 +694,15 @@ class MuseGateway(MuseClient):
         return await self._work(update)
 
     async def list_sessions(self) -> list[MuseSession]:
+        return [session for session in await self.list_console_sessions() if not session.archived]
+
+    async def list_console_sessions(self) -> list[MuseSession]:
         data = _object(await self._rpc("读取对话", lambda gw: gw.call_json("sessions.list")))
         sessions = data.get("sessions")
         mains: list[MuseSession] = []
         side: list[MuseSession] = []
         for row in sessions if isinstance(sessions, list) else []:
-            if not isinstance(row, dict) or row.get("archived"):
+            if not isinstance(row, dict):
                 continue
             sid = _text(row.get("session_id"))
             main = (
@@ -707,7 +710,7 @@ class MuseGateway(MuseClient):
                 if "is_primary" in row
                 else not row.get("is_thread", bool(sid))
             )
-            if not main and not sid:
+            if (not main and not sid) or (main and row.get("archived")):
                 continue
             session = MuseSession(
                 session_id=None if main else sid,
@@ -715,6 +718,7 @@ class MuseGateway(MuseClient):
                 title=_text(row.get("title")) or ("Main Chat" if main else "未命名对话"),
                 updated_at_ms=_int(row.get("updated_at_ms")),
                 pinned=bool(row.get("pinned")),
+                archived=bool(row.get("archived")),
             )
             (mains if main else side).append(session)
         main = (
@@ -723,6 +727,16 @@ class MuseGateway(MuseClient):
             else MuseSession(is_main=True, pinned=True)
         )
         return [main, *sorted(side, key=lambda row: (not row.pinned, -row.updated_at_ms))]
+
+    async def update_session(self, session_id: str, action: str, title: str = "") -> None:
+        if not session_id or action not in {"rename", "pin", "unpin", "archive", "unarchive"}:
+            raise MuseGatewayError("无效的对话操作。")
+        result = await self._rpc(
+            "更新侧边对话",
+            lambda gw: sdk_cli.session_op(gw, action, session_id, title),
+        )
+        if _object(result).get("ok") is False:
+            raise MuseGatewayError("Muse 拒绝了对话操作。")
 
     async def create_session(self, title: str = "") -> MuseSession:
         title = title.strip()
@@ -824,15 +838,22 @@ class MuseGateway(MuseClient):
     async def get_history(
         self, session_id: str | None = None, limit: int = 20
     ) -> list[MuseMessage]:
+        return await self.get_history_before(session_id, limit, before_seq=None)
+
+    async def get_history_before(
+        self, session_id: str | None, limit: int, *, before_seq: int | None
+    ) -> list[MuseMessage]:
         session_id = session_id or None
         messages: list[MuseMessage] = []
-        before = None
+        before = before_seq
         while len(messages) < limit:
             events, more = await self._rpc(
                 "读取历史",
                 lambda gw, page=before: _history_page(gw, session_id, limit, before_seq=page),
             )
             for event in reversed(events):
+                if before is not None and _seq(event) >= before:
+                    continue
                 message = await self._message(event, session_id)
                 if message is not None:
                     messages.append(message)
@@ -1485,13 +1506,15 @@ class MuseGateway(MuseClient):
         hits = []
         for raw in _rows(data, "hits")[:limit]:
             row = sdk_cli.search_hit_row(raw)
+            session = _object(raw.get("session"))
+            # sessions.list exposes the primary chat as None, even when search returns its ID.
+            thread = session.get("is_thread", row.get("thread"))
+            primary = session.get("is_primary", thread is False) is True
+            sid = _text(row["session_id"]) or session_id or None
             hits.append(
                 MuseSearchHit(
-                    session_id=_text(row["session_id"]) or session_id or None,
-                    session_title=(
-                        _text(_object(raw.get("session")).get("title"))
-                        or _text(raw.get("session_title"))
-                    ),
+                    session_id=None if primary else sid,
+                    session_title=_text(session.get("title")) or _text(raw.get("session_title")),
                     seq=_int(row["seq"]),
                     role=_text(row["role"]),
                     snippet=_text(row["snippet"]) or _text(row["text"]),
