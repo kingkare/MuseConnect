@@ -43,6 +43,7 @@
 | 模块 | 机制与亮点 |
 | :--- | :--- |
 | **免浏览器直连** | `hatch_sess` Cookie + Noise-XX WSS（支持多片 Noise 分帧与原生图文/大文件分片上传），单容器仅含 Python 3.11 + FFmpeg；控制台在线校验热更新 Cookie，失效自动告警。 |
+| **多账号与额度** | 按标签页切换 Muse 账号，分别管理会话、附件和审批；预览本周剩余比例、重置时间和额外词元。 |
 | **6 大 IM 平台** | **QQ OneBot v11**（NapCat/Lagrange，图文文件/纯文本排版）、**官方 QQ Bot**（OpenAPI v2 WS + Ed25519 Webhook）、**Telegram**（`/sync` 菜单、HTML 安全降级、表情审批、论坛话题）、**飞书 / Lark**（长连接 + AES Webhook）、**钉钉**（Stream 长连接、双向图文文件、@引用、占位撤回、多条回复拆分）、**Discord**（Gateway v10 + SOCKS5/HTTP 代理）。 |
 | **OpenAI / Anthropic 2API** | 提供 `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/files`、`/v1/conversations`，可直接接入 **Claude Code**、Codex CLI、Cherry Studio；支持旁支对话隔离（`muse-side` / `muse-main` / `muse-ephemeral`）、`conversation_id` 持久化复用、大文本文件上传引用、工具调用 Schema 校验、限速与退避重试（详见 [docs/API.md](./docs/API.md)）。 |
 | **多模态与自定义 TTS** | 支持全端双向图片/文件上传与云端工作区直传；OpenAI 兼容 STT；可扩展多提供方 TTS（免费 `edge`、**Cartesia Sonic**、**OpenAI 兼容**、**ElevenLabs**、**通用自定义 HTTP 模板**），控制台支持在线试听测试。 |
@@ -67,7 +68,16 @@ mkdir -p data && docker compose up -d --build
 
 > Linux 若遇卷权限问题，先执行 `sudo install -d -o 10001 -g 10001 -m 0700 data`。
 
-打开 **`http://127.0.0.1:8080`** 登录控制台：在 **Cookie 凭证** 页粘贴 `muse.ai` 的 `hatch_sess` 验证保存，在 **系统设置**（`/settings`）中直接启用并配置任意 IM 平台（保存后立即热生效，无需重启容器）。
+打开 [本地控制台](http://127.0.0.1:8080)，进入 **账号管理**（`/cookie`），在「服务账号」上点「登录 Muse」。粘贴 `muse.ai` 的 `hatch_sess`，点「验证并保存」。在 **系统设置**（`/settings`）中启用并配置 IM 平台，保存后立即生效。
+
+### 同时使用多个 Muse 账号
+
+1. 在「账号管理」点「添加账号」，填写可选备注，粘贴另一个账号的 Cookie 并验证。点账号旁的「…」可修改备注、重新验证或更新同一身份的登录。
+2. 点右上角账号名切换。选择仅对当前标签页生效，刷新页面后仍保留。可以在两个标签页分别使用工作和个人账号。切换前会验证目标账号，切回时恢复该页内未发送的草稿和附件。IM、主动推送、ACP 和 `/v1` 继续使用服务账号。
+3. 在「总览」或「账号管理」查看本周额度。页面可见时，当前账号的额度约每 5 分钟自动更新；可单独刷新或点「刷新全部额度」。刷新失败时保留上次成功读数并显示时间。Mock 模式使用模拟额度和临时账号。
+4. 移除附加账号前，先在使用它的标签页切换账号或关闭页面，再点「… → 移除账号」。移除会清除已保存的登录，保留 Muse 云端对话和本机历史文件。
+
+所有账号由同一控制台管理员管理。请保护 `ADMIN_TOKEN` 和数据目录。服务账号沿用原有 Cookie 配置；附加账号的 Cookie 加密保存在 `muse_connect.db` 中。迁移时一并备份数据目录中的 `muse-cli/profiles.key` 和 `profiles/`。
 
 ### 管理对话和消息
 
@@ -130,7 +140,13 @@ claude
 <details>
 <summary><b>主动推送与主动发送（/push）</b></summary>
 
-在任意已接入 IM 的私聊、群聊或 Telegram/飞书话题发送 **`/push here`** 即可一键订阅 Muse 主动消息；也可在控制台 **主动推送（`/push`）** 页面开关 6 平台渠道、切换 `all_unhandled` / `proactive_only` 或直接主动下发通知。默认涵盖全部 6 大平台（仅向已启用且在线的频道发送），确保 Muse 延迟完成的长任务或文件回复能够回传到原聊天。
+在任意已接入 IM 的私聊、群聊或 Telegram/飞书话题发送 **`/push here`** 即可一键订阅 Muse 主动消息；也可在控制台 **主动推送（`/push`）** 页面开关 6 平台渠道、切换 `all_unhandled` / `proactive_only` 或直接主动下发通知。默认涵盖全部 6 大平台，仅向已启用且在线的频道发送。
+
+**Telegram 链接卡片**：Muse 的外部链接卡片会显示为可点击的网址。卡片晚于正文到达时，能关联到本轮的链接会补发到原聊天或话题，无需订阅 `/push here`。
+
+**钉钉长任务**：如果 Muse 先说「正在整理」，稍后才生成结果或文件，能关联到本轮的后续回复会直接送回原私聊或群，无需订阅 `/push here` 或开启 YOLO。若任务等待审批，请在「人工审批」中处理。钉钉明确返回会话过期时，服务会用机器人 OpenAPI 继续投递，请确保已开通 `qyapi_robot_sendmsg`。
+
+本轮返回后，服务按 `MUSE_REPLY_TIMEOUT_SEC`（默认 240 秒）继续跟踪。收到新的用户消息后，旧轮次只接收带明确关联的结果。跟踪记录保存在当前进程内，建议在长任务完成后再重启。定时提醒等主动消息仍按推送配置转发。
 
 ```dotenv
 PROACTIVE_PUSH_ENABLED=true

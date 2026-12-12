@@ -1,5 +1,25 @@
 # MuseConnect 项目接续
 
+## 2026-12-12 · Telegram 链接卡片丢失（GitHub #4）
+
+- [Issue #4](https://github.com/znc15/MuseConnect/issues/4) 上报于 v0.6.1，本地 v0.7.0 也复现了只收到正文、纯卡片超时。原逻辑清空了所有 `delta.presentation` 的文本。
+- `muse/gateway.py` 在即时回复、历史和轮询中从助手 `external_link` 的 `payload.data.url` 读取有效 HTTP(S) 地址；纯链接用文本等待时间，保留仅含占位符的父消息 ID。`core/formatter.py` 单独处理整行 URL，防止 Markdown 改写路径。`core/router.py` 和 `muse/followups.py` 复用 #3 的关联与去重逻辑，Telegram 仅对延迟链接定向回传，其他推送沿用原策略。
+- 新增 `tests/test_telegram_links.py`。9 项专项与 256 项相关回归通过，Ruff 通过。用 muse-cli 0.3.25 的 `demo-books` 原始事件核对历史、轮询及 Telegram 模拟 HTTP 请求。本地已修复，真实账号联调与发布尚未执行。
+
+## 2026-12-12 · 多账号登录与额度预览
+
+- 「账号管理」复用 `/cookie`。服务账号沿用原 Cookie 和 `POST /api/cookie`，IM、主动推送、ACP、`/v1` 固定走服务账号。附加 Muse 账号先验证 VM，再加密保存。当前选择按浏览器标签页保存在 `sessionStorage`，切换会重建控制台，草稿及文件按账号和会话保留在内存。
+- `web/accounts.py` 管理 `/api/accounts`、独立网关、路由、监听和数据目录。控制台请求使用 `X-Muse-Account`，SSE 和媒体用 `?account=`。附加账号凭证密文存主库 KV；迁移保留整个数据目录，含 `muse-cli/profiles.key` 和 `profiles/`。移除登录保留本地历史文件。
+- `muse/quota.py` 通过 Muse 登录检查及订阅接口读取周额度、重置时间与额外词元。控制台入口为 `web/src/components/console/accounts.tsx`、`pages/cookie.tsx`、`pages/overview.tsx`。当前账号在总览和账号管理约 5 分钟自动刷新，失败保留上次成功值和时间。
+- 本地静态资源已构建。Ruff、TypeScript 和 278 项相关测试通过。Chromium 验证多窗口、切换失败、聊天及草稿附件隔离、更新登录和移除保护；用本地 HTTP 订阅数据验证 0 值、缺失和 429 缓存，检查桌面与 320/375px 窄屏。真实 Muse 账号和线上订阅数据待联调，未发布。
+
+## 2026-12-12 · 钉钉延迟结果丢失（GitHub #3）
+
+- 本地基线为 v0.7.0（`b9e2090`）。[Issue #3 的最新复现](https://github.com/znc15/MuseConnect/issues/3#issuecomment-7584462901)中两条回复相隔 38 秒。此前第一条返回后，后续结果走主动推送，受旧推送配置、子对话首次快照和共享主对话广播影响。
+- `muse/followups.py`、`muse/gateway.py` 记录本轮提问、插话与回复 ID，在首轮返回后按 `MUSE_REPLY_TIMEOUT_SEC`（默认 240 秒）关联延迟消息；新用户消息截断无引用的隐式关联。记录仅在当前进程内，切换 Muse VM 清空。已识别且等待重连的回复保留原目标直至消费。
+- `muse/watcher.py` 与 `core/router.py` 复用轮询、按序号去重、重新核对绑定和权限，后续结果仅发回原钉钉聊天。无需订阅推送或启用 YOLO。钉钉会话过期码 `300001` 切换机器人 OpenAPI；发送结果未知则记错误并继续后续消息。
+- 新增 `tests/test_dingtalk_followups.py`，含私聊、群聊、多人隔离、断流恢复、文件下载及引用、插话等回归。Ruff 和 236 项相关测试通过。隔离回放用实际 SDK 历史解析、路由、轮询与钉钉适配器，模拟上游及 HTTP：1.57 秒发出首条，第 38 秒注入结果与 PDF，第 40.29 秒两者抵达，下一轮无重复。真实企业钉钉与 Muse 账号联调、发布尚未执行。
+
 ## 2026-12-12 · 会话管理、消息操作与设置保护
 
 - 对话台可按名称筛选，在侧边对话右上角「…」重命名、置顶、归档。归档后可查历史，恢复后继续，草稿及附件按会话保留在当前页面内存。对话列表与信息查询通过 `session` 实时事件跨窗口更新。
@@ -17,7 +37,7 @@
 
 ## 2026-12-12 · 控制台界面与交互修复
 
-- 项目基线：0.6.1，Python / FastAPI 服务，React 19 + Vite + Tailwind 的控制台位于 `web/`。在 `web/` 执行 `npx tsc --noEmit` 和 `npm run build`；服务从 `src/muse_connect/web/static/` 提供构建结果，该目录由 Git 忽略。
+- Python / FastAPI 服务，React 19 + Vite + Tailwind 的控制台位于 `web/`。在 `web/` 执行 `npx tsc --noEmit` 和 `npm run build`；服务从 `src/muse_connect/web/static/` 提供构建结果，该目录由 Git 忽略。
 - 已确认界面要求：圆角统一 12px，下拉触发器与展开列表均使用主题样式。共用 `web/src/index.css` 的 `--radius-xl`，Tailwind 用 `rounded-xl`；CSS、动效和裁剪沿用同一变量。分组内部拼接边保持直角。
 - 下拉入口：`web/src/components/console/select.tsx` 复用 Radix Select，样式在 `web/src/styles/console.css`。系统设置、主动推送、ACP 接入、信息查询的会话文件均使用该组件。会话选项复用 `sessionKey`；主对话向接口传递原有的空会话语义。
 - 回归要点：切换 TTS 或 IM 连接方式时，保存前可切回编辑草稿；隐藏字段不参与待保存状态和提交。文件上传期间切换会话，完成后刷新当前会话。审批请求失败保留手动重试，鉴权恢复时重试一次。
