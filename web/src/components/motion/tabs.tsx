@@ -213,9 +213,9 @@ export function Tabs<T extends string = string>({
 }
 
 const listClasses: Record<Variant, string> = {
-  pill: "inline-flex items-center gap-1 rounded-full bg-card p-1",
+  pill: "inline-flex items-center gap-1 rounded-xl bg-card p-1",
   underline: "inline-flex items-center gap-1 border-b border-border",
-  segment: "inline-flex items-center gap-0 rounded-full bg-card p-0.5",
+  segment: "inline-flex items-center gap-0 rounded-xl bg-card p-0.5",
 };
 
 export function TabsList({
@@ -436,12 +436,12 @@ export function TabsList({
     if (viewport) viewport.scrollBy({ left: direction * viewport.clientWidth * 0.8, behavior: reduce ? "instant" : "smooth" });
   };
   const controlClass = "absolute inset-y-0 z-20 inline-flex w-9 items-center justify-center text-foreground transition-opacity hover:opacity-70 focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-ring disabled:pointer-events-none disabled:opacity-0";
-  const surfaceClass = variant === "pill" ? "rounded-full bg-card" : variant === "segment" ? "rounded-full bg-card" : "";
+  const surfaceClass = variant === "underline" ? "" : "rounded-xl bg-card";
 
   return (
     <div ref={rootRef} className={cn("relative isolate flex w-full max-w-full min-w-0 items-center", edges.overflow && surfaceClass, wrapperClassName)}>
       {edges.overflow && (
-        <button type="button" aria-label={t("scrollLeft")} aria-controls={viewportId} disabled={!edges.left} onClick={() => scroll(-1)} className={cn(controlClass, "left-0 rounded-l-full")}>
+        <button type="button" aria-label={t("scrollLeft")} aria-controls={viewportId} disabled={!edges.left} onClick={() => scroll(-1)} className={cn(controlClass, "left-0 rounded-l-xl")}>
           <ChevronLeft size={20} aria-hidden="true" />
         </button>
       )}
@@ -468,7 +468,7 @@ export function TabsList({
         <span aria-hidden="true" className="pointer-events-none absolute inset-y-0 right-0 z-10 w-10 rounded-r-[inherit] backdrop-blur-[2px] [mask-image:linear-gradient(to_left,black,transparent)]" />
       )}
       {edges.overflow && (
-        <button type="button" aria-label={t("scrollRight")} aria-controls={viewportId} disabled={!edges.right} onClick={() => scroll(1)} className={cn(controlClass, "right-0 rounded-r-full")}>
+        <button type="button" aria-label={t("scrollRight")} aria-controls={viewportId} disabled={!edges.right} onClick={() => scroll(1)} className={cn(controlClass, "right-0 rounded-r-xl")}>
           <ChevronRight size={20} aria-hidden="true" />
         </button>
       )}
@@ -579,7 +579,7 @@ export function TabsTrigger({
         className={cn(
           "relative isolate px-3 pb-2.5 pt-1 -mb-px text-sm font-medium transition-colors min-h-[44px] inline-flex items-center whitespace-nowrap shrink-0",
           // Drawn inside the tab, so the scrolling tab list cannot clip it.
-          "rounded-lg outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-muted-foreground",
+          "rounded-xl outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-muted-foreground",
           active ? "text-foreground" : "text-muted-foreground hover:text-foreground",
           className,
         )}
@@ -613,8 +613,8 @@ export function TabsTrigger({
         <motion.span
           key="tracked"
           data-tabs-indicator=""
-          style={{ ...track, borderRadius: 9999 }}
-          className={cn("absolute top-0 left-0 rounded-full bg-primary", indicatorClassName)}
+          style={track}
+          className={cn("absolute top-0 left-0 rounded-xl bg-primary", indicatorClassName)}
         />
       ) : active ? (
         <motion.span
@@ -622,8 +622,8 @@ export function TabsTrigger({
           data-tabs-indicator=""
           layoutId={layoutId}
           layout
-          style={{ borderRadius: 9999 }}
-          className={cn("absolute inset-0 rounded-full bg-primary", indicatorClassName)}
+          style={{ borderRadius: "var(--radius-xl)" }}
+          className={cn("absolute inset-0 rounded-xl bg-primary", indicatorClassName)}
         />
       ) : null}
       <button
@@ -645,7 +645,7 @@ export function TabsTrigger({
           // scrolling tab list cannot clip it. A mid gray reads on the page
           // and on the selected pill's fill in both themes.
           "focus-visible:outline-solid focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-muted-foreground",
-          "text-muted-foreground hover:text-foreground rounded-full",
+          "text-muted-foreground hover:text-foreground rounded-xl",
           className,
         )}
       >
@@ -705,7 +705,7 @@ export function TabsContent({
       initial={{ opacity: 0, y: reduce ? 0 : 4 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.18, ease: EASE_OUT }}
-      className={cn("mt-4 outline-none focus-visible:ring-2 focus-visible:ring-ring/40 rounded-md", className)}
+      className={cn("mt-4 outline-none focus-visible:ring-2 focus-visible:ring-ring/40 rounded-xl", className)}
     >
       {children}
     </motion.div>

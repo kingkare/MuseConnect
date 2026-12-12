@@ -32,7 +32,7 @@ export interface ClipResizeFrameProps extends Omit<HTMLMotionProps<"div">, "chil
    * content stays against the bottom. Default: "bottom"
    */
   edge?: "top" | "bottom";
-  /** Outer corner radius in px. The surface inside uses one less. */
+  /** Optional corner radius override in px. */
   radius?: number;
   /** Classes for the content box (padding goes here). */
   contentClassName?: string;
@@ -49,7 +49,7 @@ export interface ClipResizeFrameProps extends Omit<HTMLMotionProps<"div">, "chil
 export function ClipResizeFrame({
   axis = "y",
   edge = "bottom",
-  radius = 16,
+  radius,
   className,
   contentClassName,
   style,
@@ -64,17 +64,15 @@ export function ClipResizeFrame({
   // How much of the surface (px) is hidden right now: at the moving edge, or
   // split evenly between the two ends.
   const gap = useMotionValue(0);
-  const clip = (value: number, round: number) =>
+  const corner = radius === undefined ? "var(--radius-xl)" : `${radius}px`;
+  const clip = (value: number) =>
     horizontal
-      ? `inset(0 ${value / 2}px 0 ${value / 2}px round ${round}px)`
+      ? `inset(0 ${value / 2}px 0 ${value / 2}px round ${corner})`
       : fromTop
-        ? `inset(${value}px 0 0 0 round ${round}px)`
-        : `inset(0 0 ${value}px 0 round ${round}px)`;
+        ? `inset(${value}px 0 0 0 round ${corner})`
+        : `inset(0 0 ${value}px 0 round ${corner})`;
   const frameClip = useTransform(gap, (value) =>
-    Math.abs(value) > 0.5 ? clip(value, radius) : "none",
-  );
-  const surfaceClip = useTransform(gap, (value) =>
-    Math.abs(value) > 0.5 ? clip(value, radius - 1) : "none",
+    Math.abs(value) > 0.5 ? clip(value) : "none",
   );
 
   useLayoutEffect(() => {
@@ -132,12 +130,12 @@ export function ClipResizeFrame({
   return (
     <motion.div
       {...props}
-      style={{ ...style, borderRadius: radius, clipPath: frameClip }}
+      style={{ ...style, borderRadius: corner, clipPath: frameClip }}
       className={cn("bg-border p-px", horizontal && "w-fit", className)}
     >
       <motion.div
         ref={surfaceRef}
-        style={{ borderRadius: radius - 1, clipPath: surfaceClip }}
+        style={{ borderRadius: "inherit", clipPath: frameClip }}
         // Held wider than its content while shrinking, the surface keeps the
         // content centred, so the two ends close in on it evenly.
         // Held taller than its content, a top-edge surface keeps the content

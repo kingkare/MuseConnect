@@ -174,17 +174,14 @@ export function MessageBubble({
 
 function bubbleContentClass(
   variant: MessageBubbleVariant,
-  align: MessageBubbleAlign,
   interactive: boolean,
 ) {
   return cn(
-    "relative z-0 min-w-9 max-w-[82%] rounded-2xl px-3.5 py-2.5 text-sm leading-6 text-foreground",
-    // The corner by the speaker is tighter, so a bubble points at who said it.
-    align === "end" ? "rounded-ee-md" : "rounded-es-md",
-    "[&_a]:font-medium [&_a]:underline [&_a]:underline-offset-4 [&_code]:rounded [&_code]:bg-background/60 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.9em] [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-background/60 [&_pre]:p-3 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5",
+    "relative z-0 min-w-9 max-w-[82%] rounded-xl px-3.5 py-2.5 text-sm leading-6 text-foreground",
+    "[&_a]:font-medium [&_a]:underline [&_a]:underline-offset-4 [&_code]:rounded-xl [&_code]:bg-background/60 [&_code]:px-1 [&_code]:py-0.5 [&_code]:font-mono [&_code]:text-[0.9em] [&_ol]:my-2 [&_ol]:list-decimal [&_ol]:pl-5 [&_p+p]:mt-2 [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-background/60 [&_pre]:p-3 [&_ul]:my-2 [&_ul]:list-disc [&_ul]:pl-5",
     variant === "solid" &&
       "text-primary-foreground [&_code]:bg-primary-foreground/15 [&_pre]:bg-primary-foreground/15",
-    variant === "ghost" && "w-full max-w-none rounded-none px-0 py-0",
+    variant === "ghost" && "w-full max-w-none px-0 py-0",
     variant === "danger" && "text-destructive",
     interactive &&
       "cursor-pointer text-left outline-none transition-[background-color,color,transform] duration-150 hover:brightness-[0.98] focus-visible:ring-2 focus-visible:ring-ring active:scale-[0.99]",
@@ -219,7 +216,7 @@ export function MessageBubbleContent({
   const interactive =
     render?.type === "button" || render?.type === "a";
   const classes = cn(
-    bubbleContentClass(variant, align, interactive),
+    bubbleContentClass(variant, interactive),
     className,
   );
   const composedChildren = (
@@ -300,10 +297,6 @@ export function MessageBubbleGroup({
       className={cn(
         "flex w-full flex-col",
         spacing === "compact" ? "gap-1.5" : "gap-3",
-        // A bubble that follows one from the same speaker tightens its top
-        // corner on that side too, so the run reads as one turn.
-        "[&>[data-align=end]+[data-align=end]_[data-slot=message-bubble-content]]:rounded-se-md",
-        "[&>[data-align=start]+[data-align=start]_[data-slot=message-bubble-content]]:rounded-ss-md",
         className,
       )}
       {...props}
@@ -408,7 +401,7 @@ export function MessageBubbleCollapsible({
         aria-controls={contentId}
         onClick={() => setOpen(!currentOpen)}
         className={cn(
-          "mt-2 inline-flex h-7 items-center gap-1 rounded-full px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
+          "mt-2 inline-flex h-7 items-center gap-1 rounded-xl px-2 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring",
           triggerClassName,
         )}
       >

@@ -13,6 +13,7 @@ const filters = [
 ] as const;
 type Filter = typeof filters[number]["id"];
 const kinds = {
+  session: { label: "对话", icon: MessageSquare },
   message: { label: "消息", icon: MessageSquare },
   push: { label: "推送", icon: RadioTower },
   approval: { label: "审批", icon: ShieldCheck },

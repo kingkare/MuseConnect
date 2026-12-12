@@ -64,10 +64,10 @@ const VARIANT_CLASS: Record<ButtonVariant, string> = {
 };
 
 const SIZE_CLASS: Record<ButtonSize, string> = {
-  sm: "h-8 px-3 text-xs gap-1.5 rounded-full",
-  md: "h-10 px-5 text-sm gap-2 rounded-full",
-  lg: "h-12 px-6 text-base gap-2 rounded-full",
-  icon: "h-8 w-8 rounded-full",
+  sm: "h-8 px-3 text-xs gap-1.5 rounded-xl",
+  md: "h-10 px-5 text-sm gap-2 rounded-xl",
+  lg: "h-12 px-6 text-base gap-2 rounded-xl",
+  icon: "h-8 w-8 rounded-xl",
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
@@ -149,7 +149,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
               {ripples.map((r) => (
                 <motion.span
                   key={r.id}
-                  className="absolute rounded-full bg-current"
+                  className="absolute bg-current [clip-path:circle(50%)]"
                   style={{
                     left: r.x,
                     top: r.y,

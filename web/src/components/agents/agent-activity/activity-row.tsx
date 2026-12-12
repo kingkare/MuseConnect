@@ -30,7 +30,7 @@ function StepRow({ item }: { item: AgentActivityStep }) {
   const state = item.status ?? "complete";
 
   return (
-    <div className="flex min-h-7 items-start gap-2.5 rounded-md px-1.5 py-1">
+    <div className="flex min-h-7 items-start gap-2.5 rounded-xl px-1.5 py-1">
       {/* The marker morphs as the step moves on: a finished step's dot
           blurs into its check rather than snapping. */}
       <span
@@ -43,11 +43,11 @@ function StepRow({ item }: { item: AgentActivityStep }) {
             ) : state === "active" ? (
               <span className="relative grid size-3 place-items-center">
                 <motion.span
-                  className="absolute inset-0 rounded-full bg-foreground/10"
+                  className="absolute inset-0 rounded-xl bg-foreground/10"
                   animate={{ opacity: [0.35, 0.8, 0.35] }}
                   transition={{ duration: 1.5, ease: "easeInOut", repeat: Number.POSITIVE_INFINITY }}
                 />
-                <span className="size-1.5 rounded-full bg-foreground/60" />
+                <span className="size-1.5 rounded-xl bg-foreground/60" />
               </span>
             ) : (
               <Circle className="size-3" strokeWidth={1.5} />
@@ -73,7 +73,7 @@ function StepRow({ item }: { item: AgentActivityStep }) {
 
 function TextRow({ item }: { item: AgentActivityText }) {
   return (
-    <div className="rounded-md px-1.5 py-1 leading-5 text-muted-foreground">
+    <div className="rounded-xl px-1.5 py-1 leading-5 text-muted-foreground">
       {item.content}
     </div>
   );
@@ -103,7 +103,7 @@ function SearchResultRow({
     </>
   );
   const className = cn(
-    "flex min-h-7 items-center gap-2 rounded-md px-1.5 py-1 text-left outline-none transition-colors",
+    "flex min-h-7 items-center gap-2 rounded-xl px-1.5 py-1 text-left outline-none transition-colors",
     result.url && "hover:bg-foreground/[0.04] focus-visible:ring-2 focus-visible:ring-ring",
   );
 
@@ -137,7 +137,7 @@ function SearchRow({
 
   return (
     <div className="space-y-0.5">
-      <div className="flex min-h-7 items-center gap-2.5 rounded-md px-1.5 py-1 text-muted-foreground">
+      <div className="flex min-h-7 items-center gap-2.5 rounded-xl px-1.5 py-1 text-muted-foreground">
         <Search aria-hidden="true" className="size-4 shrink-0" strokeWidth={1.7} />
         <span className="min-w-0 truncate">{item.query}</span>
       </div>
@@ -201,7 +201,7 @@ function ToolRow({
     : item.action.charAt(0).toUpperCase() + item.action.slice(1);
 
   return (
-    <div className="flex min-h-8 min-w-0 items-center gap-2.5 rounded-md px-1.5 py-0.5 leading-5">
+    <div className="flex min-h-8 min-w-0 items-center gap-2.5 rounded-xl px-1.5 py-0.5 leading-5">
       <span
         aria-hidden="true"
         className="grid size-4 shrink-0 place-items-center text-muted-foreground/70"
@@ -209,7 +209,7 @@ function ToolRow({
         <ActionIcon action={item.action} />
       </span>
       <span className="shrink-0 font-medium text-foreground/90">{action}</span>
-      <span className="min-w-0 flex-1 truncate rounded-full bg-muted/80 px-2.5 py-1 font-mono text-xs text-muted-foreground/70">
+      <span className="min-w-0 flex-1 truncate rounded-xl bg-muted/80 px-2.5 py-1 font-mono text-xs text-muted-foreground/70">
         {item.target}
       </span>
       {typeof item.additions === "number" || typeof item.deletions === "number" ? (
@@ -237,7 +237,7 @@ function TraceIcon({ kind }: { kind: AgentActivityTrace["kind"] }) {
 
 function TraceRow({ item }: { item: AgentActivityTrace }) {
   return (
-    <div className="grid min-h-8 grid-cols-[1rem_auto_minmax(0,1fr)] items-center gap-2.5 rounded-md px-1.5 py-0.5">
+    <div className="grid min-h-8 grid-cols-[1rem_auto_minmax(0,1fr)] items-center gap-2.5 rounded-xl px-1.5 py-0.5">
       <span
         aria-hidden="true"
         className="grid size-4 place-items-center text-muted-foreground/70"
@@ -246,7 +246,7 @@ function TraceRow({ item }: { item: AgentActivityTrace }) {
       </span>
       <span className="font-medium text-foreground/90">{item.label}</span>
       {item.detail ? (
-        <span className="min-w-0 truncate rounded-full bg-muted/80 px-2.5 py-1 font-mono text-xs text-muted-foreground/70">
+        <span className="min-w-0 truncate rounded-xl bg-muted/80 px-2.5 py-1 font-mono text-xs text-muted-foreground/70">
           {item.detail}
         </span>
       ) : (

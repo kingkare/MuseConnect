@@ -459,7 +459,7 @@ export function AISidebar({
         <div
           aria-hidden="true"
           data-active={dropTarget?.id === null || undefined}
-          className="absolute inset-x-1 bottom-0 flex h-8 items-center justify-center rounded-lg border border-dashed border-border text-[11px] text-muted-foreground data-[active=true]:border-primary/50 data-[active=true]:bg-muted data-[active=true]:text-foreground"
+          className="absolute inset-x-1 bottom-0 flex h-8 items-center justify-center rounded-xl border border-dashed border-border text-[11px] text-muted-foreground data-[active=true]:border-primary/50 data-[active=true]:bg-muted data-[active=true]:text-foreground"
         >
           {t("moveToTop")}
         </div>

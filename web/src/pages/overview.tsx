@@ -30,7 +30,7 @@ function SignalMap({ connected, channels }: { connected: boolean; channels: Chan
         <path className="map-signal map-branch" data-online={active} d={`M131 78c23 0 23 ${y - 78} 41 ${y - 78}h14`} />
         <circle className="map-port" data-online={active} cx="186" cy={y} r="3.5" />
       </g>)}
-      <rect className="map-node" x="84" y="54" width="47" height="48" rx="13" />
+      <rect className="map-node" x="84" y="54" width="47" height="48" />
       <path className="map-glyph" d="M94 78h10m0 0 9-9h7m-16 9 9 9h7" />
       <circle className="map-port" data-online={connected} cx="31" cy="78" r="3.5" />
     </svg>

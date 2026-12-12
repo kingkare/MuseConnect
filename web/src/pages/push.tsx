@@ -1,10 +1,11 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
-  Activity, BellRing, ChevronDown, CircleAlert, ListChecks, LoaderCircle,
+  Activity, BellRing, CircleAlert, ListChecks, LoaderCircle,
   Plus, RadioTower, RefreshCw, Save, Send, SlidersHorizontal, Trash2, UsersRound, type LucideIcon,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
 import { Badge, Busy, Trouble, type Notify } from "@/components/console/primitives";
+import { ConsoleSelect } from "@/components/console/select";
 import { Button } from "@/components/motion/button/base";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Input } from "@/components/motion/input";
@@ -31,13 +32,13 @@ const policyOptions = [
   { field: "watch_bound_sessions", label: "同步监听已绑定子对话" },
   { field: "include_source_prefix", label: "附加 [Muse 主动消息] 来源前缀" },
 ] as const;
-const channelOptions = imChannels.map((value) => ({ value, label: imPlatforms[value].label }));
-const scopeOptions = [{ value: "private", label: "私聊" }, { value: "group", label: "群聊" }] as const;
+const channelOptions = imChannels.map((value) => [value, imPlatforms[value].label] as const);
+const scopeOptions = [["private", "私聊"], ["group", "群聊"]] as const;
 type SendScope = ImChannel | "all" | "target";
-const sendOptions: ReadonlyArray<{ value: SendScope; label: string }> = [
-  { value: "all", label: "全部已开启 IM" },
-  ...channelOptions.map(({ value, label }) => ({ value, label: `仅 ${label}` })),
-  { value: "target", label: "指定单个目标" },
+const sendOptions: ReadonlyArray<readonly [SendScope, string]> = [
+  ["all", "全部已开启 IM"],
+  ...channelOptions.map(([value, label]) => [value, `仅 ${label}`] as const),
+  ["target", "指定单个目标"],
 ];
 const sourceLabels: Record<string, string> = {
   route: "自定义订阅", admin: "管理员", allowed_fallback: "自动回退",
@@ -139,7 +140,9 @@ function PushSnapshot({ data }: { data: PushConfigResponse }) {
         <div className="info-kpi">
           <dt><RadioTower size={16} aria-hidden="true" />已开启转发渠道</dt>
           <dd>
-            <span className="info-kpi-value push-channel-value">{selected.map(channelLabel).join(" · ") || "未选择"}</span>
+            {selected.length ? <ul className="push-channel-value">
+              {selected.map((channel) => <li key={channel}>{channelLabel(channel)}</li>)}
+            </ul> : <span className="info-kpi-value">未选择</span>}
             {!!selected.length && <p className="info-kpi-detail">{channels.filter(({ channel, enabled, connected }) => selected.includes(channel) && enabled && connected).length} 个在线</p>}
           </dd>
         </div>
@@ -258,21 +261,6 @@ function PolicyPanel({ data, busy, saving, onSave }: {
   );
 }
 
-function PushSelect<T extends string>({ label, value, options, disabled, onChange }: {
-  label: string; value: T; options: ReadonlyArray<{ value: T; label: string }>;
-  disabled: boolean; onChange: (value: T) => void;
-}) {
-  return <label className="push-select">
-    <span className="push-field-label">{label}</span>
-    <span className="info-select">
-      <select value={value} disabled={disabled} onChange={(event) => onChange(event.target.value as T)}>
-        {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-      </select>
-      <ChevronDown size={16} aria-hidden="true" />
-    </span>
-  </label>;
-}
-
 function AddressFields({ value, busy, onChange, children }: {
   value: AddressDraft; busy: boolean; onChange: (value: AddressDraft) => void; children?: ReactNode;
 }) {
@@ -283,9 +271,9 @@ function AddressFields({ value, busy, onChange, children }: {
   const telegramTopic = value.channel === "telegram";
   return (
     <div className="push-address-fields">
-      <PushSelect label="渠道" value={value.channel} options={channelOptions} disabled={busy}
+      <ConsoleSelect label="渠道" value={value.channel} options={channelOptions} disabled={busy}
         onChange={(channel) => update({ channel })} />
-      <PushSelect label="会话范围" value={value.scope} options={scopeOptions} disabled={busy}
+      <ConsoleSelect label="会话范围" value={value.scope} options={scopeOptions} disabled={busy}
         onChange={(scope) => update({ scope })} />
       <Input label="Chat ID" required value={value.chat_id} readOnly={busy} placeholder="用户 ID 或群号"
         autoComplete="off" autoCapitalize="off" spellCheck={false} pattern="[^:]+"
@@ -467,7 +455,7 @@ function SendPanel({ api, notify }: { api: ConsoleApi; notify: Notify }) {
       <form className="push-form" onSubmit={send}>
         <div className="push-send-grid">
           <div className="push-send-controls">
-            <PushSelect label="发送范围" value={scope} options={sendOptions} disabled={sending} onChange={setScope} />
+            <ConsoleSelect label="发送范围" value={scope} options={sendOptions} disabled={sending} onChange={setScope} />
             {scope === "target" && <AddressFields value={address} busy={sending} onChange={setAddress} />}
           </div>
           <div className="push-message">

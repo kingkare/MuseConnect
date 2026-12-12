@@ -1,26 +1,27 @@
 import type { Notify } from "./primitives";
 
+export async function writeClipboard(value: string) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(value);
+  // On a plain HTTP LAN, keep the temporary input within any dialog focus trap.
+  const active = document.activeElement;
+  const buffer = document.createElement("textarea");
+  buffer.className = "console-copy-buffer";
+  buffer.readOnly = true;
+  buffer.value = value;
+  (active?.closest('[role="dialog"]') ?? document.body).append(buffer);
+  try {
+    buffer.focus({ preventScroll: true });
+    buffer.select();
+    if (!document.execCommand("copy")) throw new Error("Clipboard unavailable");
+  } finally {
+    buffer.remove();
+    if (active instanceof HTMLElement) active.focus({ preventScroll: true });
+  }
+}
+
 export async function copyText(value: string, title: string, notify: Notify) {
   try {
-    if (navigator.clipboard) {
-      await navigator.clipboard.writeText(value);
-    } else {
-      // Self-hosted consoles can be opened over plain HTTP on a LAN.
-      const active = document.activeElement;
-      const buffer = document.createElement("textarea");
-      buffer.className = "console-copy-buffer";
-      buffer.readOnly = true;
-      buffer.value = value;
-      document.body.append(buffer);
-      try {
-        buffer.focus({ preventScroll: true });
-        buffer.select();
-        if (!document.execCommand("copy")) throw new Error("Clipboard unavailable");
-      } finally {
-        buffer.remove();
-        if (active instanceof HTMLElement) active.focus({ preventScroll: true });
-      }
-    }
+    await writeClipboard(value);
     notify({ title, status: "success" });
     return true;
   } catch {

@@ -265,7 +265,7 @@ export function useTooltipPosition({
             center: along + ARROW_SIZE / 2,
             width,
             height,
-            // `rounded-full` resolves to a huge radius; the box clamps it to half its short side.
+            // The browser clamps corners to half the short side on small surfaces.
             radius: Math.min(Number.parseFloat(style.borderTopLeftRadius) || 0, width / 2, height / 2),
             border: surface.clientLeft,
           });

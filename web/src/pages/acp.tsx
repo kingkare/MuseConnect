@@ -1,11 +1,12 @@
 import { useEffect, useState, type ReactElement } from "react";
 import {
-  Check, ChevronDown, Copy, Files, KeyRound, Layers3, LoaderCircle, Plug, RefreshCw,
+  Check, Copy, Files, KeyRound, Layers3, LoaderCircle, Plug, RefreshCw,
   ShieldCheck, SquareTerminal, Trash2,
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
 import { copyText } from "@/components/console/copy";
 import { Badge, Busy, EmptyState, Trouble, type Notify } from "@/components/console/primitives";
+import { ConsoleSelect } from "@/components/console/select";
 import { Button } from "@/components/motion/button/base";
 import { Input } from "@/components/motion/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
@@ -21,6 +22,8 @@ const editors = [
 ] as const;
 const modes = ["local_coding", "cloud_muse"] as const;
 const approvals = ["ask", "read_only", "auto"] as const;
+const modeOptions = modes.map((value) => [value, value] as const);
+const approvalOptions = approvals.map((value) => [value, value] as const);
 const cli = "muse-connect";
 const adminToken = "<ADMIN_TOKEN>";
 const sourcePlaceholder = "<MUSECONNECT_SOURCE_DIR>";
@@ -104,22 +107,6 @@ function AcpSnapshot({ status }: { status: AcpStatusResponse }) {
   );
 }
 
-function ConfigSelect<T extends string>({ label, options, value, onChange }: {
-  label: string; options: readonly T[]; value: T; onChange: (value: T) => void;
-}) {
-  return (
-    <label className="acp-select">
-      <span className="acp-field-label">{label}</span>
-      <span className="info-select">
-        <select value={value} onChange={(event) => onChange(event.target.value as T)}>
-          {options.map((option) => <option key={option} value={option}>{option}</option>)}
-        </select>
-        <ChevronDown size={14} aria-hidden="true" />
-      </span>
-    </label>
-  );
-}
-
 function AcpConfig({ status, notify }: { status?: AcpStatusResponse; notify: Notify }) {
   const [editor, setEditor] = useState<Editor>("zed");
   const [transport, setTransport] = useState<Transport>("local");
@@ -182,8 +169,8 @@ function AcpConfig({ status, notify }: { status?: AcpStatusResponse; notify: Not
               autoComplete="off" autoCapitalize="off" spellCheck={false}
               placeholder={sourcePlaceholder} classNames={acpFieldClasses} />}
             <div className="acp-options">
-              <ConfigSelect label="工作模式" options={modes} value={mode} onChange={setMode} />
-              <ConfigSelect label="审批策略" options={approvals} value={approval} onChange={setApproval} />
+              <ConsoleSelect label="工作模式" options={modeOptions} value={mode} onChange={setMode} />
+              <ConsoleSelect label="审批策略" options={approvalOptions} value={approval} onChange={setApproval} />
             </div>
             {remote && <p className="acp-token-note">
               <KeyRound size={16} aria-hidden="true" />

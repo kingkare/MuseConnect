@@ -307,7 +307,7 @@ export function PromptInput({
     <form
       onSubmit={submit}
       className={cn(
-        "relative w-full rounded-3xl border border-border/80 bg-background p-2 transition-colors focus-within:border-foreground/25",
+        "relative w-full rounded-xl border border-border/80 bg-background p-2 transition-colors focus-within:border-foreground/25",
         disabled && "opacity-60",
         className,
       )}
@@ -475,7 +475,7 @@ export function PromptInput({
               <button
                 type="button"
                 disabled={disabled || loading}
-                className="inline-flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-full px-3 text-xs text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground"
+                className="inline-flex h-8 min-w-0 max-w-52 items-center gap-1.5 rounded-xl px-3 text-xs text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground"
               >
                 {currentModel?.icon ? (
                   <span aria-hidden="true" className="flex size-4 shrink-0 items-center justify-center [&_svg]:size-3.5">
@@ -525,7 +525,7 @@ export function PromptInput({
             aria-label={sendLabel}
             onClick={loading ? onStop : undefined}
             className={cn(
-              "size-8 rounded-full",
+              "size-8",
               // Nothing to send: a quiet gray chip, not a dimmed primary. It
               // lights up the moment there is a prompt.
               !loading && !canSubmit && "bg-foreground/[0.06] text-muted-foreground disabled:opacity-100",
@@ -605,7 +605,7 @@ function AddButton({
         variant="ghost"
         size="icon"
         {...props}
-        className="size-8 rounded-full data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground"
+        className="size-8 data-[state=open]:bg-foreground/[0.06] data-[state=open]:text-foreground"
       >
         <motion.span
           aria-hidden="true"

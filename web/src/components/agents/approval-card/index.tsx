@@ -133,7 +133,7 @@ function QuestionOptions({
                       : answer.selected.filter((value) => value !== option.value),
                   })
                 }
-                className="min-h-9 rounded-lg px-1.5 py-1"
+                className="min-h-9 rounded-xl px-1.5 py-1"
               />
             ))}
           </div>
@@ -153,7 +153,7 @@ function QuestionOptions({
                 label={option.label}
                 description={option.description}
                 disabled={disabled || option.disabled}
-                className="min-h-9 rounded-lg px-1.5 py-1"
+                className="min-h-9 rounded-xl px-1.5 py-1"
               />
             ))}
           </RadioGroup>
@@ -173,7 +173,7 @@ function QuestionOptions({
           }
           className={cn("p-0.5", question.options?.length && "mt-1.5")}
           classNames={{
-            field: "h-10 rounded-full border border-border bg-transparent",
+            field: "h-10 border border-border bg-transparent",
             input: "px-4 text-sm",
           }}
         />
@@ -208,7 +208,7 @@ function ProgressDots({
             opacity: index <= current ? 1 : 0.35,
           }}
           transition={SPRING_SWAP}
-          className="size-1.5 rounded-full bg-foreground"
+          className="size-1.5 rounded-xl bg-foreground"
         />
       ))}
     </span>
@@ -408,7 +408,7 @@ export function ApprovalCard({
               <span
                 data-approval-status={status}
                 className={cn(
-                  "shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                  "shrink-0 rounded-xl border px-2 py-0.5 text-[11px] font-medium transition-colors",
                   getStatusBadgeClass(status),
                 )}
               >
@@ -421,7 +421,7 @@ export function ApprovalCard({
                   type="button"
                   aria-label={t("dismiss")}
                   onClick={onDismiss}
-                  className="grid size-5 shrink-0 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                  className="grid size-5 shrink-0 place-items-center rounded-xl text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 >
                   <X className="size-4" />
                 </button>
@@ -488,7 +488,6 @@ export function ApprovalCard({
                         aria-label={t("previousQuestion")}
                         disabled={busy || currentStep === 0}
                         onClick={() => setStep(currentStep - 1)}
-                        className="rounded-full"
                       >
                         <ArrowLeft className="size-4" />
                       </Button>
@@ -517,7 +516,7 @@ export function ApprovalCard({
                     }
                     disabled={busy || !isAnswered(currentAnswer)}
                     onClick={continueQuestion}
-                    className="ml-auto rounded-full"
+                    className="ml-auto"
                   >
                     {busy ? (
                       <LoaderCircle className={cn("size-4", !reduce && "animate-spin")} />
@@ -538,7 +537,6 @@ export function ApprovalCard({
                   size="sm"
                   disabled={busy}
                   onClick={onApprove}
-                  className="rounded-full"
                 >
                   {approveLabel ?? t("approve")}
                 </Button>
@@ -548,7 +546,6 @@ export function ApprovalCard({
                     size="sm"
                     disabled={busy}
                     onClick={onRequestChanges}
-                    className="rounded-full"
                   >
                     {t("requestChanges")}
                   </Button>
@@ -559,7 +556,7 @@ export function ApprovalCard({
                     size="sm"
                     disabled={busy}
                     onClick={onReject}
-                    className="rounded-full text-muted-foreground hover:text-rose-600 dark:hover:text-rose-400"
+                    className="text-muted-foreground hover:text-rose-600 dark:hover:text-rose-400"
                   >
                     {t("reject")}
                   </Button>

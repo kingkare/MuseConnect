@@ -263,8 +263,8 @@ const MORPH_EXIT = { duration: 0.2, ease: EASE_OUT } as const;
 // A full-size clip keeps content at its final coordinates without box-to-box
 // scale correction. One progress value keeps clip and opacity synchronized;
 // clip-path and the shadow may paint, so this is not a compositor-only morph.
-function clipAt(side: Side, align: Align, radius: number, inset: number) {
-  return `inset(${side === "top" ? inset : 0}% ${align === "start" ? inset : 0}% ${side === "bottom" ? inset : 0}% ${align === "end" ? inset : 0}% round ${radius}px)`;
+function clipAt(side: Side, align: Align, radius: string, inset: number) {
+  return `inset(${side === "top" ? inset : 0}% ${align === "start" ? inset : 0}% ${side === "bottom" ? inset : 0}% ${align === "end" ? inset : 0}% round ${radius})`;
 }
 
 export interface MorphPopoverContentProps {
@@ -275,7 +275,7 @@ export interface MorphPopoverContentProps {
   align?: Align;
   /** Gap between trigger and panel, in px. Default 8. */
   sideOffset?: number;
-  /** Panel corner radius, in px. Default 16 (rounded-2xl), like every floating panel. */
+  /** Optional panel corner radius override in px. */
   radius?: number;
   /** Draw the surface shadow. Default true. */
   shadow?: boolean;
@@ -314,7 +314,7 @@ function MorphPopoverSurface({
   side = "bottom",
   align = "end",
   sideOffset = 8,
-  radius = 16,
+  radius,
   shadow = true,
   onOpenAutoFocus,
   initialFocus,
@@ -380,8 +380,9 @@ function MorphPopoverSurface({
     : 0;
 
   const progress = useMotionValue(0);
+  const corner = radius === undefined ? "var(--radius-xl)" : `${radius}px`;
   const clipPath = useTransform(progress, (p) =>
-    clipAt(resolvedSide, align, radius, 92 * (1 - p)),
+    clipAt(resolvedSide, align, corner, 92 * (1 - p)),
   );
   const surfaceOpacity = useTransform(progress, [0, 0.15], [0, 1]);
   // Reduced motion has no travel, so a short fade carries the whole entrance
@@ -521,7 +522,7 @@ function MorphPopoverSurface({
         tabIndex={-1}
         style={{
           clipPath: reduce ? undefined : clipPath,
-          borderRadius: radius,
+          borderRadius: corner,
           maxHeight: layout ? availableHeight : undefined,
           overflowX: "hidden",
           overflowY: "auto",

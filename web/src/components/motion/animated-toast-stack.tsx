@@ -87,9 +87,6 @@ export interface AnimatedToastStackProps {
 
 // The island blooms out of a dot this size and folds back into one.
 const DOT = 40;
-// One radius, never animated: the browser clamps it to half the height, so
-// the dot, the pill and the card all fall out of the size spring.
-const RADIUS = 20;
 // The card and the open list share one width, so swapping between them only
 // moves the height.
 const CARD = "w-[22rem] max-w-[calc(100vw-2rem)]";
@@ -383,11 +380,10 @@ function Island({
         setTapped(false);
         (document.activeElement as HTMLElement | null)?.blur();
       }}
-      style={{ borderRadius: RADIUS }}
       className={cn(
         // A ring, not a border: the shell's box stays exactly the content's
         // size, so leaving content is pinned where it was drawn.
-        "pointer-events-auto relative flex touch-pan-y overflow-hidden bg-card text-foreground shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)] ring-1 ring-border outline-none",
+        "pointer-events-auto relative flex touch-pan-y overflow-hidden rounded-xl bg-card text-foreground shadow-[0_8px_24px_-8px_rgb(0_0_0/0.16)] ring-1 ring-border outline-none",
         "focus-visible:ring-2 focus-visible:ring-ring",
         PIN_CLASS[position],
         classNames?.surface,
