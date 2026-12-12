@@ -1089,11 +1089,20 @@ class DingTalkAdapter(ChannelAdapter):
             param = {"content": text}
         hook = self._webhooks.get(chat)
         if hook is not None and hook[1] > int(time() * 1000):
-            result = await self._post(
-                hook[0],
-                {"msgtype": msg_type, msg_type: param},
-                operation="会话回复",
-            )
+            try:
+                result = await self._post(
+                    hook[0],
+                    {"msgtype": msg_type, msg_type: param},
+                    operation="会话回复",
+                )
+            except _DingTalkError as exc:
+                # DingTalk can expire the session before sessionWebhookExpiredTime.
+                # Only a definite rejection is safe to resend via the robot API.
+                if exc.code != "300001":
+                    raise
+                if self._webhooks.get(chat) == hook:
+                    self._webhooks.pop(chat)
+                result = await self._send_proactive(chat, msg_key, param)
         else:
             self._webhooks.pop(chat, None)
             result = await self._send_proactive(chat, msg_key, param)

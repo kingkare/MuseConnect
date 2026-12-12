@@ -6,17 +6,31 @@ import re
 from collections.abc import Iterator
 from html import escape
 
+from pydantic import AnyHttpUrl, TypeAdapter, ValidationError
+
 from muse_connect.models import ApprovalRequest, ChannelType
 
 PLAIN_TEXT_CHANNELS = frozenset({ChannelType.QQ, ChannelType.QQ_BOT, ChannelType.FEISHU})
 _LIMITS = {ChannelType.TELEGRAM: 3800, ChannelType.QQ: 2800, ChannelType.WEB: 8000}
 _WIDGET_PLACEHOLDER_RE = re.compile(r"[ \t]*\[\[?\s*hatch_widget:[^\]\r\n]+\]\]?")
 _EXCESS_BLANK_LINES_RE = re.compile(r"\n{3,}")
+_HTTP_URL = TypeAdapter(AnyHttpUrl)
 _FENCE_LINE = re.compile(r"(?m)^( {0,3})(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)")
 _PROSE_BREAKS = tuple(
     re.compile(pattern)
     for pattern in (r"\n(?:[ \t\r]*\n)+", r"\n", r"[。！？；]|[.!?](?=\s)", r"[ \t]+")
 )
+
+
+def is_http_link(text: str) -> bool:
+    """Validate one HTTP(S) link without rewriting its path, query or fragment."""
+    if not text.lower().startswith(("https://", "http://")) or not text.isprintable():
+        return False
+    try:
+        url = _HTTP_URL.validate_python(text, strict=True)
+    except ValidationError:
+        return False
+    return url.username is None and url.password is None and url.port != 0
 
 
 def strip_muse_placeholders(text: str) -> str:
@@ -196,6 +210,10 @@ def _styled(body: str, tags: tuple[str, ...]) -> str:
 
 
 def _telegram_inline(text: str) -> str:
+    # An external_link is its own line. Characters such as /_docs_/ belong to
+    # the URL, not to Markdown emphasis. Keep the visible and linked URLs identical.
+    if is_http_link(text):
+        return f'<a href="{escape(text)}">{escape(text, quote=False)}</a>'
     frames: list[tuple[str, list[str]]] = [("", [])]
     start = 0
     for match in _INLINE.finditer(text):

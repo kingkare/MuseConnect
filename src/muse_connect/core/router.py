@@ -54,6 +54,7 @@ from muse_connect.muse.base import (
     MuseGatewayError,
     interjection_scope,
 )
+from muse_connect.muse.followups import FollowupMessage, FollowupTarget, followup_target
 from muse_connect.proxy import (
     ALL_PROXY_SCOPES,
     ProxyManager,
@@ -1167,15 +1168,21 @@ class MessageRouter:
                 item.text,
                 None if item.is_commentary else item.choices,
             )
-            if not await self._say(
-                adapter,
-                message,
-                reply_text,
-                attachments=item.attachments,
-                progress_id=progress_id,
-                buttons=choice_buttons,
-            ):
-                return False
+            try:
+                if not await self._say(
+                    adapter,
+                    message,
+                    reply_text,
+                    attachments=item.attachments,
+                    progress_id=progress_id,
+                    buttons=choice_buttons,
+                ):
+                    return False
+            except Exception as exc:
+                if message.channel != ChannelType.DINGTALK:
+                    raise
+                await self._report_reply_failure(message.channel, item, exc)
+                ok = False
             progress_id = None
         return ok
 
@@ -1355,10 +1362,17 @@ class MessageRouter:
         origin: str | None = None,
     ) -> MuseReply:
         async def send_and_attribute() -> MuseReply:
-            with interjection_scope(origin):
-                reply = await self.muse.send_message(
-                    text, session_id=session_id, attachments=attachments, on_progress=on_progress
-                )
+            target = None
+            if origin and channel in (ChannelType.DINGTALK, ChannelType.TELEGRAM):
+                target = FollowupTarget(origin, links_only=channel == ChannelType.TELEGRAM)
+            direct = followup_target.set(target)
+            try:
+                with interjection_scope(origin):
+                    reply = await self.muse.send_message(
+                        text, session_id=session_id, attachments=attachments, on_progress=on_progress
+                    )
+            finally:
+                followup_target.reset(direct)
             seqs = {
                 item.seq
                 for item in [*reply.messages, *reply.commentary_messages]
@@ -1709,6 +1723,65 @@ class MessageRouter:
             session_id=binding.muse_session_id if binding else session_id,
             metadata=metadata,
         )
+
+    async def _report_reply_failure(
+        self, channel: ChannelType, item: MuseMessage, exc: Exception
+    ) -> None:
+        # A transport timeout can follow a successful write. Never replay the bubble
+        # (or expose its signed webhook URL); keep the other replies deliverable.
+        await self.store.record_activity(
+            level="error",
+            kind="message",
+            channel=channel.value,
+            title="钉钉回复未确认送达" if channel == ChannelType.DINGTALK else "Telegram 回复未确认送达",
+            detail="请在对话台查看原文。",
+            session_id=item.session_id,
+            metadata={"seq": item.seq, "error": type(exc).__name__},
+        )
+
+    async def deliver_followup(self, message: FollowupMessage) -> bool:
+        """Deliver a continuation as a reply, never as a broadcast. False defers it."""
+        binding = await self.store.get_binding(message.origin)
+        if not binding or binding.muse_session_id != message.session_id:
+            return True
+        channel = binding.channel
+        admins, users, groups = self._allowlists(channel)
+        if binding.scope == ChatScope.GROUP:
+            allowed = binding.chat_id in groups
+        else:
+            allowed = binding.chat_id in users and (
+                binding.chat_id in admins or not await self._needs_side_chat(binding)
+            )
+        if not allowed:
+            return True
+        adapter = self._connected_adapter(channel)
+        lock = self._conversation_locks.get(binding.conversation_key)
+        if not adapter or (lock and lock.locked()):
+            return False
+        text, buttons = self._format_choices_for_channel(
+            channel, binding.conversation_key, message.text, message.choices
+        )
+        try:
+            await self._deliver(
+                adapter,
+                binding.chat_id,
+                text,
+                message.attachments,
+                scope=binding.scope,
+                thread_id=parse_thread_id_from_conversation_key(binding.conversation_key),
+                buttons=buttons,
+            )
+        except Exception as exc:
+            await self._report_reply_failure(channel, message, exc)
+            return True
+        await self.store.record_activity(
+            kind="message",
+            title="已发送 Muse 后续回复",
+            channel=channel.value,
+            session_id=message.session_id,
+            metadata={"seq": message.seq},
+        )
+        return True
 
     async def handle_proactive_message(self, message: MuseMessage) -> None:
         if not self.push_manager.config.enabled:

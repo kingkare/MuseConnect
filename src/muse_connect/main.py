@@ -14,7 +14,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -31,11 +31,10 @@ from muse_connect.models import (
     IM_CHANNELS,
     ChannelType,
     GatewayStatus,
-    MuseMessage,
-    PollEventsResult,
     utc_now,
 )
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
+from muse_connect.muse.watcher import WatcherGateway as _WatcherGateway
 from muse_connect.proxy import (
     ProxyChangeCallback,
     ProxyConfig,
@@ -63,26 +62,6 @@ def _build_gateway(settings: Settings, *, proxy_manager: ProxyManager) -> MuseCl
     from muse_connect.muse.gateway import MuseGateway
 
     return MuseGateway(settings, proxy_manager=proxy_manager)
-
-
-class _WatcherGateway:
-    """Coordinate watcher reads with the router's in-flight Muse turns."""
-
-    def __init__(self, router: MessageRouter) -> None:
-        self.router = router
-
-    async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
-        return (await self.poll_session_events(None, after_seq, include_quoted=False)).messages
-
-    async def poll_session_events(
-        self, session_id: str | None, after_seq: int, *, include_quoted: bool = True
-    ) -> PollEventsResult:
-        return await self.router.poll_session_for_watcher(
-            session_id, after_seq, include_quoted=include_quoted
-        )
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.router.muse, name)
 
 
 class ChannelLifecycleManager:
@@ -293,6 +272,8 @@ def build_runtime(settings: Settings) -> FastAPI:
         should_include_quoted=lambda: push_manager.config.forward_mode == "all_unhandled",
         should_watch_bound_sessions=lambda: push_manager.config.watch_bound_sessions,
         on_bound_session_message=router.handle_bound_session_message,
+        followup_cursors=getattr(muse, "followup_cursors", None),
+        on_followup=router.deliver_followup,
         is_push_enabled=lambda: push_manager.config.enabled,
         is_yolo_enabled=lambda: settings.muse_yolo_mode,
     )

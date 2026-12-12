@@ -7,14 +7,44 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from muse_connect.models import ApprovalRequest, MuseMessage, SessionBinding, utc_now
+from muse_connect.models import (
+    ApprovalRequest,
+    MuseMessage,
+    PollEventsResult,
+    SessionBinding,
+    utc_now,
+)
 from muse_connect.muse.base import MuseAuthError, MuseClient
+from muse_connect.muse.followups import FollowupMessage
 from muse_connect.store import StateStore
+
+if TYPE_CHECKING:
+    from muse_connect.core.router import MessageRouter
 
 _LOG = logging.getLogger(__name__)
 _CURSOR_KEY = "muse:main_last_seq"
+
+
+class WatcherGateway:
+    """Coordinate watcher reads with the router's in-flight Muse turns."""
+
+    def __init__(self, router: MessageRouter) -> None:
+        self.router = router
+
+    async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
+        return (await self.poll_session_events(None, after_seq, include_quoted=False)).messages
+
+    async def poll_session_events(
+        self, session_id: str | None, after_seq: int, *, include_quoted: bool = True
+    ) -> PollEventsResult:
+        return await self.router.poll_session_for_watcher(
+            session_id, after_seq, include_quoted=include_quoted
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.router.muse, name)
 
 
 class MuseWatcher:
@@ -32,6 +62,8 @@ class MuseWatcher:
         on_bound_session_message: Callable[[SessionBinding, MuseMessage], Awaitable[None]] | None = None,
         is_push_enabled: Callable[[], bool] | None = None,
         is_yolo_enabled: Callable[[], bool] | None = None,
+        followup_cursors: Callable[[], dict[str | None, int]] | None = None,
+        on_followup: Callable[[FollowupMessage], Awaitable[bool]] | None = None,
     ) -> None:
         self.muse = muse
         self.store = store
@@ -49,6 +81,8 @@ class MuseWatcher:
         self._on_bound_session_message = on_bound_session_message
         self._is_push_enabled = is_push_enabled
         self._is_yolo_enabled = is_yolo_enabled
+        self._followup_cursors = followup_cursors
+        self._on_followup = on_followup
         self._auth_alerted = False
         self._failures = 0
         self._poll_lock = asyncio.Lock()
@@ -92,6 +126,10 @@ class MuseWatcher:
                 seq = int(stored)
                 if seq >= 0:
                     return seq
+        if self._followup_cursors:
+            baseline = self._followup_cursors().get(None)
+            if baseline is not None:
+                return baseline
         return await self._snapshot_cursor(None, _CURSOR_KEY)
 
     async def _snapshot_cursor(self, session_id: str | None, key: str) -> int:
@@ -118,58 +156,98 @@ class MuseWatcher:
         async with self._poll_lock:
             await self._poll()
 
-    async def _poll_main(self, *, include_quoted: bool, push_enabled: bool) -> None:
-        if self.main_last_seq is None:
-            self.main_last_seq = await self._load_cursor()
-        cursor = self.main_last_seq
-        result = await self.muse.poll_session_events(None, cursor, include_quoted=include_quoted)
+    async def _poll_session(
+        self,
+        sid: str | None,
+        cursor: int,
+        *,
+        include_quoted: bool,
+        push_enabled: bool,
+        bindings: list[SessionBinding] | None = None,
+    ) -> int:
+        result = await self.muse.poll_session_events(sid, cursor, include_quoted=include_quoted)
+        prefix = "main" if sid is None else f"session:{sid}"
+        safe = result.safe_cursor
+        deferred: set[str] = set()
         for msg in sorted(result.messages, key=lambda item: item.seq):
             if msg.seq <= cursor:
                 continue
-            marked = await self.store.mark_event_handled(
-                f"main:seq:{msg.seq}", origin_channel="watcher"
-            )
+            key = f"{prefix}:seq:{msg.seq}"
+            if isinstance(msg, FollowupMessage):
+                if await self.store.is_event_handled(key):
+                    continue
+                if (
+                    msg.origin in deferred
+                    or not self._on_followup
+                    or not await self._on_followup(msg)
+                ):
+                    # Keep this chat ordered without stalling other chats or approvals.
+                    deferred.add(msg.origin)
+                    safe = min(safe, msg.seq - 1)
+                    continue
+                await self.store.mark_event_handled(
+                    key, origin_channel=msg.origin.partition(":")[0]
+                )
+                continue
+            marked = await self.store.mark_event_handled(key, origin_channel="watcher")
             if marked and push_enabled:
-                await self.on_proactive_message(msg)
+                if sid is None:
+                    await self.on_proactive_message(msg)
+                elif self._on_bound_session_message and bindings:
+                    for binding in bindings:
+                        await self._on_bound_session_message(binding, msg)
                 self.forwarded_count += 1
-        if result.safe_cursor > cursor:
-            await self.store.set_kv(_CURSOR_KEY, str(result.safe_cursor))
-            self.main_last_seq = result.safe_cursor
+        return safe
+
+    async def _poll_main(self, *, include_quoted: bool, push_enabled: bool) -> None:
+        if self.main_last_seq is None:
+            self.main_last_seq = await self._load_cursor()
+        cursor = await self._poll_session(
+            None, self.main_last_seq, include_quoted=include_quoted, push_enabled=push_enabled
+        )
+        if cursor > self.main_last_seq:
+            await self.store.set_kv(_CURSOR_KEY, str(cursor))
+            self.main_last_seq = cursor
 
     async def _poll_bound_sessions(self, *, include_quoted: bool, push_enabled: bool) -> None:
-        watch_bound = bool(self._should_watch_bound_sessions and self._should_watch_bound_sessions())
-        on_message = self._on_bound_session_message
-        if not watch_bound or on_message is None:
+        watch_bound = bool(
+            self._should_watch_bound_sessions and self._should_watch_bound_sessions()
+        )
+        direct = self._followup_cursors() if self._followup_cursors else {}
+        if not self._on_bound_session_message:
+            watch_bound = False
+        if not watch_bound and not direct:
             self.watched_sessions_count = 1
             return
 
         by_session: dict[str, list[SessionBinding]] = {}
-        for binding in await self.store.list_bindings():
-            if (sid := binding.muse_session_id) is not None:
-                by_session.setdefault(sid, []).append(binding)
+        if watch_bound:
+            for binding in await self.store.list_bindings():
+                if (sid := binding.muse_session_id) is not None:
+                    by_session.setdefault(sid, []).append(binding)
+        for sid in direct:
+            if sid is not None:
+                by_session.setdefault(sid, [])
 
         self.watched_sessions_count = 1 + len(by_session)
         for sid, bindings in by_session.items():
             try:
                 key = f"muse:session_last_seq:{sid}"
                 stored = await self.store.get_kv(key)
-                if stored is None:
+                if stored is None and sid not in direct:
                     await self._snapshot_cursor(sid, key)
                     continue
-                cursor = int(stored)
-                result = await self.muse.poll_session_events(sid, cursor, include_quoted=include_quoted)
-                for msg in sorted(result.messages, key=lambda item: item.seq):
-                    if msg.seq <= cursor:
-                        continue
-                    marked = await self.store.mark_event_handled(
-                        f"session:{sid}:seq:{msg.seq}", origin_channel="watcher"
-                    )
-                    if marked and push_enabled:
-                        for binding in bindings:
-                            await on_message(binding, msg)
-                        self.forwarded_count += 1
-                if result.safe_cursor > cursor:
-                    await self.store.set_kv(key, str(result.safe_cursor))
+                # For newly created chats, history can already contain the second reply.
+                cursor = int(stored) if stored is not None else direct[sid]
+                safe = await self._poll_session(
+                    sid,
+                    cursor,
+                    include_quoted=include_quoted,
+                    push_enabled=push_enabled and bool(bindings),
+                    bindings=bindings,
+                )
+                if stored is None or safe > cursor:
+                    await self.store.set_kv(key, str(safe))
             except MuseAuthError:
                 raise
             except Exception as exc:
