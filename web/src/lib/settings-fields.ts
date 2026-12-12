@@ -22,6 +22,7 @@ export type SettingField<Key extends string = string> = {
   | { kind: "number"; min: number; max: number; integer?: boolean; unit?: "bytes" }
 );
 
+export const enabledField = { key: "enabled", label: "启用此平台", kind: "switch" } as const;
 export const accessFields = [
   { key: "admin_users", label: "管理员 ID", kind: "text" },
   { key: "allowed_users", label: "允许的用户 ID", kind: "text" },
@@ -267,26 +268,69 @@ export interface SettingIssue {
   message: string;
 }
 
-export function settingsPatch(edits: SettingsEdits): { patch: Record<string, unknown>; issue?: SettingIssue } {
+export interface SettingChange {
+  section: SettingsSection;
+  field: SettingField;
+  before: string;
+  after: string;
+}
+
+export function settingField(section: SettingsSection, key: string): SettingField | undefined {
+  if (isImChannel(section)) {
+    if (key === "enabled") return enabledField;
+    const access = accessFields.find((field) => field.key === key);
+    if (access) return access;
+  }
+  return settingsFields[section].find((field) => field.key === key);
+}
+
+function describeChange(section: SettingsSection, field: SettingField, saved: SettingValues, value: SettingValue): SettingChange {
+  const previous = saved[field.key];
+  if (field.kind === "secret") {
+    const configured = saved[`has_${field.key}`] === true;
+    return { section, field, before: configured ? "已配置" : "未配置", after: !value ? "清除" : configured ? "替换" : "新增" };
+  }
+  // URLs, account lists and custom request templates can include private data.
+  if (field.kind === "textarea" || field.kind === "text" && (isImChannel(section) || field.key.endsWith("_url"))) {
+    return { section, field, before: previous ? "已填写" : "未填写", after: !value ? "清空" : previous ? "已修改" : "新增" };
+  }
+  function label(v: string | boolean | number) {
+    if (field.kind === "switch") return v ? "开启" : "关闭";
+    if (field.kind === "select") return field.options.find(([key]) => key === v)?.[1] ?? String(v);
+    return v === "" || v == null ? "空" : String(v);
+  }
+  return { section, field, before: label(previous), after: label(value) };
+}
+
+export function settingsPatch(view: SettingsView, edits: SettingsEdits) {
   const patch: Record<string, unknown> = {};
+  const changes: SettingChange[] = [];
+  let issue: SettingIssue | undefined;
   const channels: Partial<Record<ImChannel, object>> = {};
   for (const section of Object.keys(edits) as SettingsSection[]) {
+    const saved = readSection(view, section);
     const delta: Record<string, string | boolean | number> = {};
     for (const [key, value] of Object.entries(edits[section] ?? {})) {
-      const field: SettingField | undefined = settingsFields[section].find((candidate) => candidate.key === key);
-      if (field?.kind === "number") {
+      const field = settingField(section, key);
+      // Keep inactive drafts for switching back, but never submit hidden fields or secret clears.
+      if (!field || !isSettingFieldVisible(field, saved, edits[section])) continue;
+      if (field.kind === "number" && value !== "" && Number(value) === saved[key]) continue;
+      changes.push(describeChange(section, field, saved, value));
+      if (field.kind === "number") {
         const number = value === "" ? NaN : Number(value);
         if (!Number.isFinite(number) || number < field.min || number > field.max || field.integer && !Number.isInteger(number)) {
-          return { patch, issue: { section, key, message: `请输入 ${field.min} 至 ${field.max} 之间的${field.integer ? "整数" : "数值"}。` } };
+          issue ??= { section, key, message: `请输入 ${field.min} 至 ${field.max} 之间的${field.integer ? "整数" : "数值"}。` };
+          continue;
         }
         delta[key] = number;
       } else if (section === "voice" && key === "tts_api_key" && value === "") {
         delta.clear_tts_api_key = true;
       } else delta[key] = value;
     }
+    if (!Object.keys(delta).length) continue;
     if (isImChannel(section)) channels[section] = delta;
     else patch[section] = delta;
   }
   if (Object.keys(channels).length) patch.channels = channels;
-  return { patch };
+  return { patch, changes, issue };
 }

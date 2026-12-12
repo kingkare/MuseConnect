@@ -29,6 +29,7 @@ export function useLiveActivity(
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
   const [reconnects, setReconnects] = useState(0);
+  const [sessionRevision, setSessionRevision] = useState(0);
   const [chatCursors, setChatCursors] = useState<Record<string, string>>({});
   const reloadHistory = useRef<() => void>(() => {});
 
@@ -78,6 +79,7 @@ export function useLiveActivity(
         loadHistory();
         if (hasOpened) {
           setReconnects((count) => count + 1);
+          setSessionRevision((revision) => revision + 1);
           onReconnect();
         }
         hasOpened = true;
@@ -95,6 +97,7 @@ export function useLiveActivity(
           if (buffered.length > 100) buffered.shift();
         }
         setEvents((previous) => mergeEvents([event], previous));
+        if (event.kind === "session") setSessionRevision((revision) => revision + 1);
         if (event.kind === "push" || event.kind === "message") {
           setChatCursors((previous) => ({ ...previous, [sessionKey(event.session_id)]: activityKey(event) }));
         }
@@ -123,5 +126,5 @@ export function useLiveActivity(
     };
   }, [api, onActivity, onReconnect]);
 
-  return { events, state, historyLoading, historyError, reconnects, chatCursors, reloadHistory };
+  return { events, state, historyLoading, historyError, reconnects, sessionRevision, chatCursors, reloadHistory };
 }

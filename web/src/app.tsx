@@ -1,16 +1,17 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowRight, KeyRound, LoaderCircle, RefreshCw } from "lucide-react";
 import { MotionConfig } from "motion/react";
 import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/animated-toast-stack";
 import { Button } from "@/components/motion/button/base";
 import { Busy, GateCard, Trouble } from "@/components/console/primitives";
 import { Shell, usePage } from "@/components/console/shell";
-import { useLiveActivity } from "@/hooks/use-live-activity";
+import { sessionKey, useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource } from "@/hooks/use-resource";
 import { useTheme } from "@/hooks/use-theme";
 import { ApiError, createApi, errorText, health, TOKEN_KEY, verify } from "@/lib/api";
 import { isImChannel } from "@/lib/channels";
 import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
+import type { HistorySearch } from "@/pages/info";
 import { OverviewPage } from "@/pages/overview";
 
 const AboutPage = lazy(() => import("@/pages/about").then(({ AboutPage }) => ({ default: AboutPage })));
@@ -42,19 +43,28 @@ function Console({
   const readUpdate = useCallback((signal: AbortSignal) => api.checkUpdate(updateRequest.force, signal), [api, updateRequest]);
   const updateCheck = useResource(readUpdate);
   const [decisions, setDecisions] = useState(() => new Map<string, ApprovalRequest>());
-  const { page, go } = usePage();
+  const settingsDirty = useRef(false);
+  const onDirtyChange = useCallback((dirty: boolean) => { settingsDirty.current = dirty; }, []);
+  const confirmLeave = useCallback(() => !settingsDirty.current || window.confirm("系统设置尚未保存，确定放弃修改并离开？"), []);
+  const { page, go } = usePage(confirmLeave);
   const [chatVisited, setChatVisited] = useState(page === "chat");
+  const [chatKey, setChatKey] = useState(sessionKey(null));
+  const [historySearch, setHistorySearch] = useState<HistorySearch>();
   const refreshStatus = status.refresh;
   const refreshApprovals = approvals.refresh;
 
   useEffect(() => {
     if (page === "chat") setChatVisited(true);
+    if (page !== "chat" && page !== "info") setHistorySearch(undefined);
     if (page === "approvals") void refreshApprovals();
   }, [page, refreshApprovals]);
 
-  const gatewayAuthenticated = status.data?.gateway.authenticated ?? false;
+  const gatewayAuthenticated = status.data?.gateway.authenticated;
+  const previousAuth = useRef<boolean | undefined>(undefined);
   useEffect(() => {
-    if (gatewayAuthenticated && approvals.error) void refreshApprovals();
+    // Retry once on auth recovery. A failed request also changes approvals.error.
+    if (previousAuth.current === false && gatewayAuthenticated && approvals.error) void refreshApprovals();
+    previousAuth.current = gatewayAuthenticated;
   }, [gatewayAuthenticated, approvals.error, refreshApprovals]);
 
   useEffect(() => {
@@ -106,16 +116,21 @@ function Console({
   return <>
     <Shell page={page} go={go} pending={pending} connectedChannels={connectedChannels} stream={live.state}
       version={healthInfo.version} hasUpdate={!!updateCheck.data?.has_update && !updateCheck.data.error} {...appearance}
-      onLogout={healthInfo.auth_required ? onLogout : undefined}>
+      onLogout={healthInfo.auth_required ? () => { if (confirmLeave()) onLogout(); } : undefined}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
-        {page === "info" && <InfoPage api={api} go={go} notify={notify} />}
+        {page === "info" && <InfoPage api={api} go={go} notify={notify} initialSearch={historySearch} sessionRevision={live.sessionRevision}
+          openChat={(id, search) => {
+            setHistorySearch(search);
+            setChatKey(sessionKey(id));
+            go("chat");
+          }} />}
         {page === "acp" && <AcpPage api={api} notify={notify} />}
         {page === "api-access" && <ApiAccessPage api={api} notify={notify} go={go} />}
         {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "push" && <PushPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
-        {page === "settings" && <SettingsPage api={api} notify={notify} channels={status.data?.channels}
+        {page === "settings" && <SettingsPage api={api} notify={notify} channels={status.data?.channels} onDirtyChange={onDirtyChange}
           onUpdated={({ channel_statuses, reloaded_sections }) => {
             status.update((current) => current && { ...current, channels: channel_statuses });
             void refreshStatus();
@@ -134,7 +149,14 @@ function Console({
         {page === "activity" && <ActivityPage live={live} />}
         {(chatVisited || page === "chat") && (
           <div className="chat-route" hidden={page !== "chat"}>
-            <ChatPage api={api} live={live} active={page === "chat"} notify={notify} />
+            <ChatPage api={api} live={live} active={page === "chat"} notify={notify}
+              selectedKey={chatKey} onSelect={(key) => {
+                setChatKey(key);
+                setHistorySearch(undefined);
+              }} onSearch={() => {
+                setHistorySearch(historySearch ?? { scope: chatKey === sessionKey(null) ? "all" : chatKey, query: "", limit: 15 });
+                go("info");
+              }} />
           </div>
         )}
       </Suspense>

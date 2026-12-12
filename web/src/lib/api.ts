@@ -8,6 +8,7 @@ import type {
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
+export type ChatAction = "rename" | "pin" | "unpin" | "archive" | "unarchive";
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -100,11 +101,16 @@ export function createApi(token: string) {
     updateProxy: (body: ProxyUpdateRequest) => put<{ ok: boolean; proxy: ProxyConfigView }>("/api/proxy", body),
     resetProxy: () => post<{ ok: boolean; proxy: ProxyConfigView }>("/api/proxy/reset", {}),
     testProxy: (candidate?: ProxyUpdateRequest) => post<ProxyTestResponse>("/api/proxy/test", candidate ?? {}),
-    chats: async (signal?: AbortSignal) => (await get<{ sessions: MuseSession[] }>("/api/chats", signal)).sessions,
+    chats: async (signal?: AbortSignal) => (await get<{ sessions: MuseSession[] }>("/api/chats?include_archived=true", signal)).sessions,
+    updateChat: async (session_id: string, action: ChatAction, title?: string) =>
+      (await post<{ sessions: MuseSession[] }>("/api/chats/action", { session_id, action, title })).sessions,
     createChat: (title: string) => post<{ session: MuseSession }>("/api/chats", { title }),
-    messages: async (session_id: SessionId, signal?: AbortSignal) => {
-      const query = new URLSearchParams({ limit: "50" });
+    messages: async (session_id: SessionId, signal?: AbortSignal, { beforeSeq, limit = 50 }: {
+      beforeSeq?: number; limit?: number;
+    } = {}) => {
+      const query = new URLSearchParams({ limit: String(limit) });
       if (session_id !== null) query.set("session_id", session_id);
+      if (beforeSeq !== undefined) query.set("before_seq", String(beforeSeq));
       return (await get<{ session_id: SessionId; messages: MuseMessage[] }>(`/api/chats/messages?${query}`, signal)).messages;
     },
     send: (text: string, session_id: SessionId, files: File[]) => {

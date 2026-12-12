@@ -3,9 +3,10 @@ import {
   type ClipboardEvent, type DragEvent, type FormEvent, type MouseEvent,
 } from "react";
 import {
-  AtSign, Check, ChevronDown, ChevronRight, Download, FileText, ImageIcon, MessageSquare,
-  Paperclip, Plus, RefreshCw, Upload, X,
+  Archive, ArchiveRestore, ArrowDown, AtSign, Check, ChevronDown, ChevronRight, ChevronUp, Copy,
+  Download, FileText, ImageIcon, MessageSquare, Paperclip, Pin, Plus, RefreshCw, Reply, RotateCcw, Search, Upload, X,
 } from "lucide-react";
+import { AlertDialog } from "radix-ui";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { AISidebar, type SidebarResource } from "@/components/agents/ai-sidebar";
@@ -13,11 +14,13 @@ import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shi
 import { MessageBubble, MessageBubbleContent } from "@/components/agents/message-bubble";
 import { PromptInput } from "@/components/agents/prompt-input";
 import { Busy, EmptyState, Mark, Trouble, type Notify } from "@/components/console/primitives";
+import { SessionActions } from "@/components/console/session-actions";
+import { copyText } from "@/components/console/copy";
 import { Button } from "@/components/motion/button/base";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { sessionKey, type useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource, type Resource } from "@/hooks/use-resource";
-import { errorText, type ConsoleApi } from "@/lib/api";
+import { ApiError, errorText, type ChatAction, type ConsoleApi } from "@/lib/api";
 import { normalizeChatMarkdown } from "@/lib/chat-markdown";
 import type { Attachment, MuseChoiceGroup, MuseMessage, MuseReply, MuseSession, SessionId } from "@/lib/contracts";
 import { dayLabel, fileSize, sessionTitle, stampLabel, timeLabel } from "@/lib/presentation";
@@ -27,10 +30,15 @@ type Draft = { text: string; files: File[] };
 type Turn = { id: number; draft: Draft; createdAt: string; state: "sending" | "merged" };
 type SendNote = { id: number; message: string; draft?: Draft };
 type TurnResult = { kind: "merged" } | { kind: "reply"; reply: MuseReply } | { kind: "failed"; message: string };
-type ConversationState = { draft: Draft; messages?: MuseMessage[]; pending: Turn[]; sendNotes: SendNote[] };
+type ConversationState = {
+  draft: Draft; messages?: MuseMessage[]; pending: Turn[]; sendNotes: SendNote[];
+  hasEarlier?: boolean; expanded?: boolean;
+};
+const historyPageSize = 50;
 const emptyDraft: Draft = { text: "", files: [] };
 const emptyConversation: ConversationState = { draft: emptyDraft, pending: [], sendNotes: [] };
 const sideGroup = "side-chats";
+const archiveGroup = "archived-chats";
 const composerInputId = "chat-composer-input";
 
 function messageKey(message: MuseMessage) {
@@ -39,6 +47,25 @@ function messageKey(message: MuseMessage) {
 
 function uniqueMessages(items: MuseMessage[]) {
   return [...new Map(items.map((item) => [messageKey(item), item])).values()];
+}
+
+function historyPage(items: MuseMessage[]) {
+  const ordered = uniqueMessages(items).sort((a, b) => a.seq && b.seq && a.seq !== b.seq
+    ? a.seq - b.seq : Date.parse(a.created_at) - Date.parse(b.created_at));
+  const messages = ordered.slice(-historyPageSize);
+  // A page can contain several presentations of the same message.
+  return { messages, hasEarlier: items.length > historyPageSize && messages[0]?.seq > 1 };
+}
+
+function refreshHistory(chat: ConversationState, latest: ReturnType<typeof historyPage>, browsing: boolean): ConversationState {
+  if (chat.pending.length) return chat;
+  // Keep a contiguous prefix only if the new snapshot and the loaded history overlap.
+  const first = latest.messages[0];
+  if ((chat.expanded || browsing) && chat.messages && first && latest.hasEarlier) {
+    const overlap = chat.messages.findIndex((item) => messageKey(item) === messageKey(first));
+    if (overlap >= 0) return { ...chat, messages: uniqueMessages([...chat.messages.slice(0, overlap), ...latest.messages]) };
+  }
+  return { ...chat, ...latest, expanded: false };
 }
 
 function outgoingId(turn: Turn) {
@@ -126,7 +153,7 @@ function settleTurn(chat: ConversationState, turn: Turn, result: TurnResult): Co
     note = { id: turn.id, message: result.message, draft: turn.draft };
   }
   return {
-    ...chat, pending, messages: pending.length ? messages : messages.slice(-50),
+    ...chat, pending, messages,
     sendNotes: note ? [...chat.sendNotes, note] : chat.sendNotes,
   };
 }
@@ -220,9 +247,15 @@ function MessageChoices({
   );
 }
 
+interface MessageActions {
+  copy: (text: string) => void;
+  quote?: (text: string) => void;
+  regenerate?: () => void;
+}
+
 function Message({
-  item, api, pendingState, onPickChoice, choicesDisabled,
-}: {
+  item, api, pendingState, onPickChoice, choicesDisabled, copy, quote, regenerate,
+}: MessageActions & {
   item: MuseMessage;
   api: ConsoleApi;
   pendingState?: Turn["state"];
@@ -242,6 +275,11 @@ function Message({
           {item.is_commentary && <span className="commentary-label">过程</span>}
           <time dateTime={item.created_at} title={stampLabel(item.created_at)}>{timeLabel(item.created_at)}</time>
           {pendingState && <span className="commentary-label">{pendingState === "merged" ? "已插话" : "发送中"}</span>}
+          {!pendingState && item.text && <div className="message-actions">
+            <button type="button" aria-label="复制消息" title="复制消息" onClick={() => copy(item.text)}><Copy size={14} /></button>
+            {quote && <button type="button" aria-label="引用回复" title="引用回复" onClick={() => quote(item.text)}><Reply size={15} /></button>}
+            {regenerate && <button type="button" aria-label="重新生成" title="重新生成" onClick={regenerate}><RotateCcw size={14} /></button>}
+          </div>}
         </div>
         <MessageBubble variant={own ? "tint" : "ghost"} align={own ? "end" : "start"} animateIn={!!pendingState} className="chat-bubble">
           <MessageBubbleContent className="chat-bubble-content">
@@ -273,14 +311,15 @@ function Message({
 }
 
 function MessageDays({
-  items, api, onPickChoice, pending,
-}: {
+  items, api, onPickChoice, pending, copy, quote, regenerate,
+}: MessageActions & {
   items: MuseMessage[];
   api: ConsoleApi;
   onPickChoice: (option: string) => void;
   pending: Turn[];
 }) {
   const pendingStates = new Map(pending.map((turn) => [outgoingId(turn), turn.state]));
+  const last = items[items.length - 1];
   let previousDay = "";
   return items.map((item) => {
     const id = messageKey(item);
@@ -290,8 +329,9 @@ function MessageDays({
     return (
       <div key={id} className="message-entry">
         {divider && <div className="chat-date">{date}</div>}
-        <Message item={item} api={api} onPickChoice={onPickChoice}
-          pendingState={pendingStates.get(id)} choicesDisabled={!!pending.length} />
+        <Message item={item} api={api} onPickChoice={onPickChoice} copy={copy} quote={quote}
+          regenerate={item === last && item.role === "assistant" && !item.is_commentary ? regenerate : undefined}
+          pendingState={pendingStates.get(id)} choicesDisabled={!quote || !!pending.length} />
       </div>
     );
   });
@@ -313,23 +353,29 @@ interface SessionRailProps {
 function SessionRail({
   sessions, currentKey, select, creating, createOpen, setCreateOpen, createTitle, setCreateTitle, createError, onCreate,
 }: SessionRailProps) {
+  const [filter, setFilter] = useState("");
+  const keyword = filter.trim().toLocaleLowerCase();
   const items = useMemo<SidebarResource[]>(() => {
-    const result = sessions.data ?? [];
+    const result = (sessions.data ?? []).filter((item) => sessionTitle(item).toLocaleLowerCase().includes(keyword));
     const leaf = (session: MuseSession): SidebarResource => ({
       id: sessionKey(session.session_id), kind: "file",
-      label: sessionTitle(session) + (session.archived ? "（已归档）" : ""),
+      label: sessionTitle(session),
     });
-    const main = result.filter(({ is_main }) => is_main).map(leaf);
-    const side = result.filter(({ is_main }) => !is_main)
-      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated_at_ms - a.updated_at_ms).map(leaf);
-    return side.length ? [...main, { id: sideGroup, label: "侧边对话", kind: "folder", children: side }] : main;
-  }, [sessions.data]);
+    const tree = result.filter(({ is_main }) => is_main).map(leaf);
+    const side = result.filter(({ is_main, archived }) => !is_main && !archived)
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updated_at_ms - a.updated_at_ms);
+    const archived = result.filter((item) => item.archived);
+    if (side.length) tree.push({ id: sideGroup, label: "侧边对话", kind: "folder", children: side.map(leaf) });
+    if (archived.length) tree.push({ id: archiveGroup, label: "已归档", kind: "folder", children: archived.map(leaf) });
+    return tree;
+  }, [sessions.data, keyword]);
+  const pinned = new Set(sessions.data?.filter((s) => s.pinned && !s.is_main && !s.archived).map((s) => sessionKey(s.session_id)));
 
   return (
     <div className="session-rail">
       <div className="session-create">
         <Button size="sm" variant="outline" className="session-create-button" aria-expanded={createOpen}
-          onClick={() => setCreateOpen(!createOpen)} disabled={creating || !sessions.data}>
+          onClick={() => { setFilter(""); setCreateOpen(!createOpen); }} disabled={creating || !sessions.data}>
           <Plus size={17} />新建侧边对话
         </Button>
         {createOpen && (
@@ -345,20 +391,27 @@ function SessionRail({
           </form>
         )}
       </div>
+      <div className="session-filter">
+        <Search size={15} aria-hidden="true" />
+        <input type="search" aria-label="搜索对话名称" placeholder="搜索对话名称" value={filter}
+          onChange={(e) => setFilter(e.target.value)} />
+      </div>
       <div className="session-list">
         {!!sessions.error && <Trouble retry={() => void sessions.refresh()}>{errorText(sessions.error, "读取对话列表失败。")}</Trouble>}
         {!sessions.data && sessions.loading && <Busy>正在读取对话</Busy>}
-        {sessions.data && <AISidebar items={items} readOnly activeId={currentKey} onActiveChange={select}
-          defaultExpandedIds={[sideGroup]} ariaLabel="对话列表" className="chat-tree"
-          renderIcon={(item) => item.kind === "folder" ? <ChevronRight size={16} className="session-chevron" /> : <MessageSquare size={16} />} />}
+        {sessions.data && !items.length && keyword && <p className="session-no-results">未找到匹配的对话</p>}
+        {sessions.data && <AISidebar key={keyword ? "filtered" : "all"} items={items} readOnly activeId={currentKey} onActiveChange={select}
+          defaultExpandedIds={[sideGroup, archiveGroup]} ariaLabel="对话列表" className="chat-tree"
+          renderIcon={(item) => item.kind === "folder" ? <ChevronRight size={16} className="session-chevron" />
+            : pinned.has(item.id) ? <Pin size={15} className="session-pin" aria-label="已置顶" /> : <MessageSquare size={16} />} />}
       </div>
     </div>
   );
 }
 
-function Composer({ draft, update, send, replying, disabled }: {
+function Composer({ draft, update, send, replying, disabled, jumpToLatest }: {
   draft: Draft; update: (draft: Draft) => void; send: (text: string) => void;
-  replying: boolean; disabled: boolean;
+  replying: boolean; disabled: boolean; jumpToLatest?: () => void;
 }) {
   const picker = useRef<HTMLInputElement>(null);
   function handlePaste(event: ClipboardEvent<HTMLDivElement>) {
@@ -406,6 +459,9 @@ function Composer({ draft, update, send, replying, disabled }: {
           leadingAction={<>
             <Button variant="ghost" size="icon" className="add-attachment" aria-label="上传图片或文件" title="上传图片或文件"
               disabled={disabled} onClick={() => picker.current?.click()}><Paperclip size={19} /></Button>
+            {jumpToLatest && <Button size="sm" variant="secondary" className="latest-control" onClick={jumpToLatest}>
+              <ArrowDown size={15} />回到最新
+            </Button>}
             <span className="composer-status" role="status">{replying ? "Muse 正在回复…" : ""}</span>
           </>} />
       </div>
@@ -413,18 +469,26 @@ function Composer({ draft, update, send, replying, disabled }: {
   );
 }
 
-export function ChatPage({ api, live, active, notify }: {
+export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onSearch }: {
   api: ConsoleApi; live: ReturnType<typeof useLiveActivity>; active: boolean; notify: Notify;
+  selectedKey: string; onSelect: (key: string) => void; onSearch: () => void;
 }) {
-  const sessions = useResource(api.chats);
-  const [selectedKey, setSelectedKey] = useState(sessionKey(null));
+  const { reconnects, sessionRevision } = live;
+  const sessions = useResource(useCallback((signal: AbortSignal) => api.chats(signal), [api, sessionRevision]), active);
   const [conversations, setConversations] = useState<Record<string, ConversationState>>({});
   const [readError, setReadError] = useState<{ key: string; message: string }>();
   const [reading, setReading] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [earlierError, setEarlierError] = useState("");
+  const [showLatest, setShowLatest] = useState(false);
+  const earlierRequest = useRef<AbortController>(null);
+  const scrollAnchor = useRef<{ row: HTMLElement; top: number }>(null);
   const [reload, setReload] = useState(0);
   const [drawer, setDrawer] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [managing, setManaging] = useState(false);
+  const [regenerate, setRegenerate] = useState<MuseMessage>();
   const [createTitle, setCreateTitle] = useState("");
   const [createError, setCreateError] = useState("");
   const [dragging, setDragging] = useState(false);
@@ -436,34 +500,31 @@ export function ChatPage({ api, live, active, notify }: {
   const previousSession = useRef<string | undefined>(undefined);
 
   const available = sessions.data;
-  const selected = available?.find((session) => sessionKey(session.session_id) === selectedKey)
-    ?? available?.find(({ is_main }) => is_main) ?? available?.[0];
+  const selected = available?.find((session) => sessionKey(session.session_id) === selectedKey);
   const sessionId = selected?.session_id;
-  const key = selected ? sessionKey(selected.session_id) : selectedKey;
-  const { draft, messages, pending, sendNotes } = conversations[key] ?? emptyConversation;
+  const key = selectedKey;
+  const { draft, messages, pending, sendNotes, hasEarlier } = conversations[key] ?? emptyConversation;
   const replying = pending.length > 0;
+  const writable = !!selected && !selected.archived && !managing;
   const cursor = live.chatCursors[key];
-  const reconnects = live.reconnects;
-  const refreshSessions = sessions.refresh;
   const updateConversation = useCallback((apply: (chat: ConversationState) => ConversationState) => {
     setConversations((previous) => ({ ...previous, [key]: apply(previous[key] ?? emptyConversation) }));
   }, [key]);
 
   useEffect(() => {
-    if (reconnects && active) void refreshSessions();
-  }, [reconnects, active, refreshSessions]);
-
-  useEffect(() => {
-    if (!active || sessionId === undefined || replying) return;
+    if (!active || sessionId === undefined || replying) {
+      setReading(false);
+      return;
+    }
     const controller = new AbortController();
     setReading(true);
     setReadError(undefined);
-    void api.messages(sessionId, controller.signal).then(
+    void api.messages(sessionId, controller.signal, { limit: historyPageSize + 1 }).then(
       (list) => {
         if (controller.signal.aborted) return;
-        const ordered = uniqueMessages(list).sort((a, b) => a.seq && b.seq && a.seq !== b.seq
-          ? a.seq - b.seq : Date.parse(a.created_at) - Date.parse(b.created_at));
-        updateConversation((chat) => chat.pending.length ? chat : { ...chat, messages: ordered });
+        const latest = historyPage(list);
+        const browsing = !followTail.current || !!earlierRequest.current;
+        updateConversation((chat) => refreshHistory(chat, latest, browsing));
       },
       (error: unknown) => {
         if (!controller.signal.aborted) setReadError({ key, message: errorText(error, "读取消息失败。") });
@@ -471,6 +532,45 @@ export function ChatPage({ api, live, active, notify }: {
     ).finally(() => { if (!controller.signal.aborted) setReading(false); });
     return () => controller.abort();
   }, [api, active, sessionId, replying, key, cursor, reconnects, reload, updateConversation]);
+
+  useLayoutEffect(() => {
+    setLoadingEarlier(false);
+    setEarlierError("");
+    setRegenerate(undefined);
+    return () => {
+      earlierRequest.current?.abort();
+      earlierRequest.current = null;
+      scrollAnchor.current = null;
+    };
+  }, [active, key]);
+
+  async function loadEarlier() {
+    const beforeSeq = messages?.[0]?.seq;
+    if (!beforeSeq || earlierRequest.current || sessionId === undefined || !hasEarlier) return;
+    const controller = new AbortController();
+    earlierRequest.current = controller;
+    setLoadingEarlier(true);
+    setEarlierError("");
+    try {
+      const result = await api.messages(sessionId, controller.signal, { beforeSeq, limit: historyPageSize + 1 });
+      if (controller.signal.aborted) return;
+      const earlier = historyPage(result.filter((item) => item.seq < beforeSeq));
+      const row = stream.current?.querySelector<HTMLElement>(".chat-message");
+      if (row) scrollAnchor.current = { row, top: row.getBoundingClientRect().top };
+      updateConversation((chat) => {
+        if (chat.messages?.[0]?.seq !== beforeSeq) return chat;
+        return { ...chat, expanded: true, hasEarlier: earlier.hasEarlier,
+          messages: uniqueMessages([...earlier.messages, ...chat.messages]) };
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) setEarlierError(errorText(error, "读取更早消息失败。"));
+    } finally {
+      if (!controller.signal.aborted) {
+        earlierRequest.current = null;
+        setLoadingEarlier(false);
+      }
+    }
+  }
 
   useEffect(() => {
     const wide = matchMedia("(min-width: 1100px)");
@@ -485,9 +585,15 @@ export function ChatPage({ api, live, active, notify }: {
     if (previousSession.current !== key) {
       previousSession.current = key;
       followTail.current = true;
+      setShowLatest(false);
+    }
+    const anchor = scrollAnchor.current;
+    scrollAnchor.current = null;
+    if (anchor && node.contains(anchor.row) && !followTail.current) {
+      node.scrollTop += anchor.row.getBoundingClientRect().top - anchor.top;
     }
     if (followTail.current) node.scrollTop = node.scrollHeight;
-  }, [active, key, messages, pending, readError, sendNotes]);
+  }, [active, key, messages, pending, readError, sendNotes, loadingEarlier]);
 
   useEffect(() => {
     const content = stream.current;
@@ -502,14 +608,14 @@ export function ChatPage({ api, live, active, notify }: {
   }, [active]);
 
   function select(id: string) {
-    setSelectedKey(id);
+    onSelect(id);
     setDrawer(false);
   }
 
   async function create(event: FormEvent) {
     event.preventDefault();
     const title = createTitle.trim();
-    if (creating || !title) return;
+    if (creating || managing || !title) return;
     setCreating(true);
     setCreateError("");
     try {
@@ -526,8 +632,31 @@ export function ChatPage({ api, live, active, notify }: {
     }
   }
 
+  async function manage(action: ChatAction, title?: string) {
+    if (!sessionId || managing || creating) return;
+    setManaging(true);
+    try {
+      const updated = await api.updateChat(sessionId, action, title);
+      sessions.update(() => updated);
+      const labels = { pin: "已置顶", unpin: "已取消置顶", rename: "对话已重命名", archive: "对话已归档", unarchive: "对话已恢复" };
+      notify({ title: labels[action], status: "success" });
+    } finally {
+      setManaging(false);
+    }
+  }
+
   function updateDraft(next: Draft) {
     updateConversation((chat) => ({ ...chat, draft: next }));
+  }
+
+  function quote(text: string) {
+    const block = text.trim().replace(/^/gm, "> ");
+    updateDraft({ ...draft, text: block + "\n\n" + draft.text });
+    requestAnimationFrame(() => {
+      const input = document.getElementById(composerInputId) as HTMLTextAreaElement | null;
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(input.value.length, input.value.length);
+    });
   }
 
   function restoreDraft(note: SendNote) {
@@ -544,14 +673,14 @@ export function ChatPage({ api, live, active, notify }: {
     document.getElementById(composerInputId)?.focus({ preventScroll: true });
   }
 
-  async function send(text: string, includeDraftFiles = true) {
-    const files = includeDraftFiles ? draft.files : [];
-    if (sessionId === undefined || (!text && !files.length)) return;
+  async function send({ text, files }: Draft, source: "composer" | "action" | number) {
+    if (!writable || sessionId === undefined || (!text && !files.length)) return;
     const turn: Turn = { id: ++nextTurn.current, draft: { text, files }, createdAt: new Date().toISOString(), state: "sending" };
     followTail.current = true;
     updateConversation((chat) => ({
       ...chat,
-      draft: includeDraftFiles ? emptyDraft : chat.draft,
+      draft: source === "composer" ? emptyDraft : chat.draft,
+      sendNotes: typeof source === "number" ? chat.sendNotes.filter((note) => note.id !== source) : chat.sendNotes,
       pending: [...chat.pending, turn],
       messages: [...(chat.messages ?? []), toOutgoing(turn, sessionId)],
     }));
@@ -562,17 +691,18 @@ export function ChatPage({ api, live, active, notify }: {
     } catch (error) {
       const message = `发送失败：${errorText(error, "请稍后重试。")}`;
       updateConversation((chat) => settleTurn(chat, turn, { kind: "failed", message }));
+      if (error instanceof ApiError && error.status === 409) void sessions.refresh();
     }
   }
 
   const railProps = {
-    sessions, currentKey: key, select, creating, createOpen, setCreateOpen, createTitle,
+    sessions, currentKey: key, select, creating: creating || managing, createOpen, setCreateOpen, createTitle,
     setCreateTitle: (name: string) => { setCreateTitle(name); setCreateError(""); },
     createError, onCreate: (event: FormEvent) => void create(event),
   };
-  const refreshMessages = () => setReload((version) => version + 1);
+  const refreshMessages = () => { void sessions.refresh(); setReload((version) => version + 1); };
   const failedRead = readError?.key === key ? readError.message : undefined;
-  const canAttach = !!selected;
+  const canAttach = writable;
 
   function hasDraggedFiles(event: DragEvent<HTMLElement>) {
     return Array.from(event.dataTransfer?.types ?? []).includes("Files");
@@ -622,14 +752,14 @@ export function ChatPage({ api, live, active, notify }: {
         )}
         <header className="conversation-header">
           <div className="conversation-heading">
-            <MessageSquare size={19} aria-hidden="true" />
+            {selected?.archived ? <Archive size={19} /> : <MessageSquare size={19} aria-hidden="true" />}
             <h1 id="conversation-title">{selected ? sessionTitle(selected) : "对话台"}</h1>
           </div>
           <div className="conversation-actions">
             <Sheet open={drawer && active} onOpenChange={setDrawer}>
               <SheetTrigger asChild>
-                <Button variant="outline" size="sm" className="mobile-sessions action-button">
-                  切换对话<ChevronDown size={14} />
+                <Button variant="outline" size="sm" className="mobile-sessions action-button" aria-label="切换对话">
+                  切换<span>对话</span><ChevronDown size={14} />
                 </Button>
               </SheetTrigger>
               <SheetContent side="left" className="chat-drawer" aria-describedby={undefined}>
@@ -637,29 +767,50 @@ export function ChatPage({ api, live, active, notify }: {
                 <SessionRail {...railProps} />
               </SheetContent>
             </Sheet>
+            <Button size="icon" variant="ghost" aria-label="搜索历史消息" title="搜索历史消息" onClick={onSearch}>
+              <Search size={17} aria-hidden="true" />
+            </Button>
             <Button size="icon" variant="ghost" aria-label="刷新消息" title="刷新消息" className="refresh-messages"
-              disabled={reading || replying || !selected} onClick={refreshMessages}>
+              disabled={reading || replying || managing || sessions.loading} onClick={refreshMessages}>
               <RefreshCw size={17} className={reading && !replying ? "motion-safe:animate-spin" : ""} />
             </Button>
+            {selected && !selected.is_main && !selected.archived && active &&
+              <SessionActions key={key} session={selected} busy={managing || creating} replying={replying}
+                update={manage} notify={notify} />}
           </div>
         </header>
+        {failedRead && selected && <Trouble retry={refreshMessages}>{failedRead}</Trouble>}
         <div ref={viewport} className="chat-viewport" onScroll={(event) => {
           const element = event.currentTarget;
           followTail.current = element.scrollHeight - element.clientHeight - element.scrollTop < 80;
+          setShowLatest(!followTail.current);
         }}>
           <div ref={stream} className="chat-timeline">
-            {failedRead && <Trouble retry={refreshMessages}>{failedRead}</Trouble>}
             {!selected && sessions.loading && <Busy>正在载入对话台</Busy>}
             {!selected && !!sessions.error && <div className="mobile-session-error">
               <Trouble retry={() => void sessions.refresh()}>{errorText(sessions.error, "读取对话列表失败。")}</Trouble>
             </div>}
+            {!selected && !sessions.loading && !!available?.length && <EmptyState title="该对话已不在列表中">
+              <Button size="sm" variant="outline" onClick={() => select(sessionKey(null))}>返回主对话</Button>
+            </EmptyState>}
             {selected && !messages && !replying && !failedRead && <Busy>正在载入消息</Busy>}
             {selected && !!messages && !messages.length && !replying && !failedRead && !sendNotes.length && (
-              <EmptyState icon={<Mark className="chat-empty-mark" />} title="开始对话">发送消息或添加附件。</EmptyState>
+              <EmptyState icon={<Mark className="chat-empty-mark" />} title={selected.archived ? "暂无消息" : "开始对话"}>
+                {!selected.archived && "发送消息或添加附件。"}
+              </EmptyState>
             )}
             {!selected && !!available && !available.length && <EmptyState icon={<MessageSquare size={22} />} title="暂无对话" />}
-            {!!messages?.length && <MessageDays items={messages} api={api}
-              onPickChoice={(option) => void send(option, false)} pending={pending} />}
+            {selected && hasEarlier && <div className="history-controls">
+              {earlierError && <span className="field-error" role="alert">{earlierError}</span>}
+              <Button size="sm" variant="outline" disabled={loadingEarlier || reading} aria-busy={loadingEarlier}
+                onClick={() => void loadEarlier()}><ChevronUp size={15} />
+                {loadingEarlier ? "正在加载…" : earlierError ? "重试加载" : "加载更早消息"}
+              </Button>
+            </div>}
+            {selected && !!messages?.length && <MessageDays items={messages} api={api} pending={pending}
+              copy={(text) => void copyText(text, "已复制消息", notify)} quote={writable ? quote : undefined}
+              regenerate={writable && !replying && !reading && !failedRead ? () => setRegenerate(messages[messages.length - 1]) : undefined}
+              onPickChoice={(text) => void send({ text, files: [] }, "action")} />}
             {sendNotes.map((note) => (
               <div className="chat-send-note" key={note.id}>
                 <Trouble>
@@ -669,7 +820,13 @@ export function ChatPage({ api, live, active, notify }: {
                     <span className="send-note-draft">{note.draft.files.map((file) => file.name).join("、")}</span>
                   )}
                 </Trouble>
-                {note.draft && <Button size="sm" variant="ghost" onClick={() => restoreDraft(note)}>取回草稿</Button>}
+                {note.draft && writable && <div className="send-note-actions">
+                  <Button size="sm" variant="ghost" onClick={() => restoreDraft(note)}>取回草稿</Button>
+                  <Button size="sm" variant="outline" disabled={replying}
+                    onClick={() => { if (note.draft) void send(note.draft, note.id); }}>
+                    <RotateCcw size={14} />重新发送
+                  </Button>
+                </div>}
               </div>
             ))}
             {replying && (
@@ -679,8 +836,37 @@ export function ChatPage({ api, live, active, notify }: {
             )}
           </div>
         </div>
-        <Composer key={key} draft={draft} update={updateDraft} send={(text) => void send(text)} replying={replying}
-          disabled={!selected} />
+        <AlertDialog.Root open={!!regenerate && active} onOpenChange={(open) => { if (!open) setRegenerate(undefined); }}>
+          <AlertDialog.Portal>
+            <AlertDialog.Overlay className="proxy-dialog-overlay" />
+            <AlertDialog.Content className="panel proxy-dialog">
+              <AlertDialog.Title>重新生成回答？</AlertDialog.Title>
+              <AlertDialog.Description>向 Muse 发送一条新请求，保留原回答和当前草稿。</AlertDialog.Description>
+              <div className="proxy-dialog-actions">
+                <AlertDialog.Cancel asChild><Button variant="outline">取消</Button></AlertDialog.Cancel>
+                <AlertDialog.Action asChild>
+                  <Button disabled={!writable || replying || !regenerate || !messages?.length ||
+                      messageKey(regenerate) !== messageKey(messages[messages.length - 1])}
+                    onClick={() => void send({ text: "请为上一条回答重新生成一版，仅回复内容，无需重复执行操作。", files: [] }, "action")}>
+                    重新生成
+                  </Button>
+                </AlertDialog.Action>
+              </div>
+            </AlertDialog.Content>
+          </AlertDialog.Portal>
+        </AlertDialog.Root>
+        {selected?.archived ? <div className="archived-footer">
+          <span>已归档</span>
+          <Button size="sm" disabled={managing || creating} onClick={() => void manage("unarchive").catch((error) =>
+            notify({ title: errorText(error, "恢复对话失败。"), status: "error" }))}>
+            <ArchiveRestore size={15} />恢复对话
+          </Button>
+        </div> : <Composer key={key} draft={draft} update={updateDraft}
+          send={(text) => void send({ text, files: draft.files }, "composer")} replying={replying}
+          disabled={!writable} jumpToLatest={showLatest && selected ? () => {
+            const node = viewport.current;
+            if (node) node.scrollTop = node.scrollHeight;
+          } : undefined} />}
       </section>
     </div>
   );

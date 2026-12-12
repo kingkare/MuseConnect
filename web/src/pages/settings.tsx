@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
-  AudioLines, ChevronDown, CircleCheck, Copy, KeyRound, LoaderCircle, Mic, Network, Plug, RadioTower,
-  RotateCcw, Save, SquareTerminal, Timer, Volume2, Waypoints,
+  AudioLines, CircleCheck, Copy, KeyRound, LoaderCircle, Mic, Network, Plug, RadioTower,
+  RotateCcw, Save, SquareTerminal, Timer, Undo2, Volume2, Waypoints,
 } from "lucide-react";
-import { AlertDialog } from "radix-ui";
+import { AlertDialog, Dialog } from "radix-ui";
 import { copyText } from "@/components/console/copy";
 import { Badge, Busy, Trouble, type Notify } from "@/components/console/primitives";
+import { ConsoleSelect } from "@/components/console/select";
 import { Button } from "@/components/motion/button/base";
 import { Input } from "@/components/motion/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
@@ -15,9 +16,10 @@ import { channelState, imChannels, imPlatforms, isImChannel } from "@/lib/channe
 import type { ChannelStatus, ImChannel, SettingsUpdateResponse, SettingsView, TtsProvider } from "@/lib/contracts";
 import { fileSize } from "@/lib/presentation";
 import {
-  accessFields, apiSettingsFields, isSettingFieldVisible, isSettingsSection, readSection, settingsFields, settingsPatch, settingsSectionLabel,
+  accessFields, apiSettingsFields, enabledField, isSettingFieldVisible, isSettingsSection, readSection,
+  settingField, settingsFields, settingsPatch, settingsSectionLabel,
   ttsFieldsFor, ttsPreviewVoice, ttsProviderLabels,
-  type SettingField, type SettingIssue, type SettingValue, type SettingsEdits, type SettingsSection,
+  type SettingChange, type SettingField, type SettingIssue, type SettingValue, type SettingsEdits, type SettingsSection,
 } from "@/lib/settings-fields";
 
 const tabs = [
@@ -36,7 +38,6 @@ const apiGroups = [
   { id: "sessions", title: "会话与稳定性", fields: apiSettingsFields.sessions },
 ] as const;
 const defaultTtsTestText = "你好，这是 MuseConnect 语音合成测试。";
-const enabledField = { key: "enabled", label: "启用此平台", kind: "switch" } as const;
 type Tab = typeof tabs[number]["id"];
 type Operation = "save" | "reset";
 
@@ -132,17 +133,11 @@ function Field({ section, field, editor, secretAction }: {
   const presets = field.kind === "text" ? field.presets : undefined;
   const wide = field.wide || presets || field.kind === "textarea";
   return <div className={wide ? "settings-field settings-field-wide" : "settings-field"}>
-    {field.kind === "select" ? <label className="settings-select">
-      <span className="settings-field-label">{field.label}</span>
-      <span className="info-select">
-        <select id={id} name={field.key} value={String(value)} disabled={busy}
-          aria-invalid={!!error || undefined} aria-describedby={describedBy} onChange={(event) => set(event.target.value)}>
-          {field.options.map(([option, label]) => <option key={option} value={option}>{label}</option>)}
-        </select>
-        <ChevronDown size={15} aria-hidden="true" />
-      </span>
+    {field.kind === "select" ? <>
+      <ConsoleSelect id={id} name={field.key} label={field.label} value={String(value)} options={field.options}
+        disabled={busy} invalid={!!error} describedBy={describedBy} onChange={set} />
       {error && <span className="field-error" id={`${id}-error`} role="alert">{error}</span>}
-    </label> : field.kind === "textarea" ? <>
+    </> : field.kind === "textarea" ? <>
       <label className="settings-field-label" htmlFor={id}>{field.label}</label>
       <textarea id={id} name={field.key} className="settings-input-surface settings-input-text" rows={3}
         value={String(value ?? "")} placeholder={field.placeholder} readOnly={busy}
@@ -237,12 +232,7 @@ function TtsPanel({ api, editor }: { api: ConsoleApi; editor: Editor }) {
     revision.current += 1;
     setPreview(undefined);
   }, []);
-  useEffect(clearPreview, [view.voice, clearPreview]);
-
-  const ttsEditor: Editor = { ...editor, change(section, field, value) {
-    editor.change(section, field, value);
-    clearPreview();
-  } };
+  useEffect(clearPreview, [view.voice, edits.voice, clearPreview]);
 
   async function test() {
     if (busy || testing) return;
@@ -276,7 +266,7 @@ function TtsPanel({ api, editor }: { api: ConsoleApi; editor: Editor }) {
   const TestIcon = testing ? LoaderCircle : Volume2;
   const audio = preview && "audioUrl" in preview ? preview : undefined;
   return <SettingsPanel id="settings-tts-title" title="语音合成 · TTS" icon={Volume2}>
-    <Fields section="voice" editor={ttsEditor} fields={ttsFieldsFor(provider)} />
+    <Fields section="voice" editor={editor} fields={ttsFieldsFor(provider)} />
     <div className="settings-tts-test" role="group" aria-label="语音合成试听">
       <div className="settings-tts-test-controls">
         <Input className="settings-tts-test-input" classNames={fieldClasses} label="试听文本" value={text}
@@ -360,8 +350,49 @@ function PlatformEditor({ platform, onSelect, channels, editor, notify }: {
   </div>;
 }
 
-export function SettingsPage({ api, notify, channels, onUpdated }: {
+function SettingsReview({ changes, editor, discard }: {
+  changes: SettingChange[]; editor: Editor; discard: () => void;
+}) {
+  const [confirm, setConfirm] = useState(false);
+  return <Dialog.Root onOpenChange={() => setConfirm(false)}>
+    <Dialog.Trigger asChild>
+      <Button variant="outline" size="sm" disabled={editor.busy}>查看修改（{changes.length}）</Button>
+    </Dialog.Trigger>
+    <Dialog.Portal>
+      <Dialog.Overlay className="proxy-dialog-overlay" />
+      <Dialog.Content className="panel proxy-dialog settings-review" aria-describedby={undefined}>
+        <Dialog.Title>{confirm ? "撤销所有未保存的修改？" : `待保存的修改（${changes.length}）`}</Dialog.Title>
+        <ul>
+          {changes.map(({ section, field, before, after }) => {
+            const label = `${settingsSectionLabel(section)} · ${field.label}`;
+            return <li key={fieldId(section, field.key)}>
+              <div>
+                <strong><span>{settingsSectionLabel(section)}</span>{field.label}</strong>
+                <p>{before} <span aria-label="改为">→</span> <b>{after}</b></p>
+              </div>
+              {!confirm && <Button variant="ghost" size="sm" aria-label={`撤销 ${label}`} onClick={() => editor.change(section, field)}>
+                <Undo2 size={15} />撤销
+              </Button>}
+            </li>;
+          })}
+        </ul>
+        <div className="proxy-dialog-actions">
+          {confirm ? <>
+            <Button variant="outline" onClick={() => setConfirm(false)}>取消</Button>
+            <Button onClick={discard}>确认撤销</Button>
+          </> : <>
+            <Button variant="ghost" onClick={() => setConfirm(true)}>全部撤销</Button>
+            <Dialog.Close asChild><Button>继续编辑</Button></Dialog.Close>
+          </>}
+        </div>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>;
+}
+
+export function SettingsPage({ api, notify, channels, onUpdated, onDirtyChange }: {
   api: ConsoleApi; notify: Notify; channels?: ChannelStatus[]; onUpdated: (response: SettingsUpdateResponse) => void;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   const resource = useResource(api.getSettings);
   const view = resource.data;
@@ -371,10 +402,25 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
   const [operation, setOperation] = useState<Operation>();
   const [issue, setIssue] = useState<SettingIssue>();
   const [requestError, setRequestError] = useState("");
-  const dirty = Object.keys(edits).length > 0;
+  const { patch, changes, issue: invalid } = view ? settingsPatch(view, edits) : { patch: {}, changes: [] };
+  const dirty = changes.length > 0;
   const busy = resource.loading || !!operation;
   const resetScope: SettingsSection[] = tab === "im" ? [platform] : tab === "tools" ? ["acp", "update"] : [tab];
   const resetName = tab === "tools" ? "ACP 与更新" : sectionNames(resetScope);
+
+  useLayoutEffect(() => {
+    if (!dirty) return;
+    onDirtyChange(true);
+    function warn(event: BeforeUnloadEvent) {
+      event.preventDefault();
+      event.returnValue = true;
+    }
+    window.addEventListener("beforeunload", warn);
+    return () => {
+      onDirtyChange(false);
+      window.removeEventListener("beforeunload", warn);
+    };
+  }, [dirty, onDirtyChange]);
 
   useEffect(() => {
     if (issue) document.getElementById(fieldId(issue.section, issue.key))?.focus();
@@ -418,7 +464,6 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
     event.preventDefault();
     if (!view || busy || !dirty) return;
     setRequestError("");
-    const { patch, issue: invalid } = settingsPatch(edits);
     if (invalid) { showIssue(invalid); return; }
     setIssue(undefined);
     setOperation("save");
@@ -434,7 +479,7 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
       const match = /\b([a-z_]+)\.([a-z_]+)\b/.exec(message);
       if (match && isSettingsSection(match[1])) {
         const section = match[1];
-        const field = settingsFields[section].find(({ key }) => key === match[2]);
+        const field = settingField(section, match[2]);
         if (field && isSettingFieldVisible(field, readSection(view, section), edits[section])) {
           showIssue({ section, key: field.key, message });
           notify({ title: "保存设置失败", status: "error" });
@@ -488,7 +533,11 @@ export function SettingsPage({ api, notify, channels, onUpdated }: {
       <div className="page-actions settings-actions" data-dirty={dirty}>
         <div className="settings-action-status" role="status">
           {view && <Badge tone={view.source === "runtime" ? "info" : "neutral"}>{view.source === "runtime" ? "运行期持久化" : "环境变量默认"}</Badge>}
-          {dirty && <Badge tone="warning">未保存更改</Badge>}
+          {dirty && editor && <SettingsReview changes={changes} editor={editor} discard={() => {
+            setEdits({});
+            setIssue(undefined);
+            setRequestError("");
+          }} />}
         </div>
         <div className="settings-action-buttons">
           <AlertDialog.Root>

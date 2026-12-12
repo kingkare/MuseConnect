@@ -40,13 +40,27 @@ function readPage(): Page {
   return pages.find((page) => page.path === path)?.id ?? "overview";
 }
 
-export function usePage() {
+export function usePage(confirmLeave: () => boolean) {
   const [page, setPage] = useState(readPage);
+  const position = useRef<number>(history.state?.consoleIndex ?? 0);
   useEffect(() => {
-    const read = () => setPage(readPage());
+    history.replaceState({ ...history.state, consoleIndex: position.current }, "");
+    function read(event: PopStateEvent) {
+      const next = readPage();
+      const index = event.state?.consoleIndex ?? 0;
+      if (next !== page && !confirmLeave()) {
+        // Return to the original history entry without dropping the forward stack.
+        const delta = position.current - index;
+        if (delta) history.go(delta);
+        else history.replaceState({ consoleIndex: position.current }, "", pages.find((p) => p.id === page)?.path);
+        return;
+      }
+      position.current = index;
+      setPage(next);
+    }
     addEventListener("popstate", read);
     return () => removeEventListener("popstate", read);
-  }, []);
+  }, [page, confirmLeave]);
   useEffect(() => {
     document.title = `${pages.find(({ id }) => id === page)?.title} | MuseConnect 控制台`;
   }, [page]);
@@ -54,8 +68,8 @@ export function usePage() {
     page,
     go: (next: Page) => {
       const target = pages.find(({ id }) => id === next);
-      if (!target || target.path === location.pathname) return;
-      history.pushState(null, "", target.path);
+      if (!target || next === page || !confirmLeave()) return;
+      history.pushState({ consoleIndex: ++position.current }, "", target.path);
       setPage(next);
     },
   };

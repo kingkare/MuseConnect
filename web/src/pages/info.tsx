@@ -1,12 +1,16 @@
-import { useCallback, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
 import {
-  Activity, ArrowUpRight, Check, ChevronDown, Clock3, Copy, Download, FileText, FolderOpen, KeyRound, Mail,
+  Activity, ArrowUpRight, BookOpenText, Check, Clock3, Copy, Download, FileText, FolderOpen, KeyRound, Mail,
   MessagesSquare, Network, Plug, RefreshCw, Search, Server, Target, Upload, UserRound,
 } from "lucide-react";
 import { Badge, Busy, EmptyState, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
+import { writeClipboard } from "@/components/console/copy";
+import { ConsoleSelect } from "@/components/console/select";
 import { Button, ButtonLink, type ButtonLinkProps } from "@/components/motion/button/base";
 import { Input } from "@/components/motion/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { sessionKey } from "@/hooks/use-live-activity";
 import { useResource, type Resource } from "@/hooks/use-resource";
 import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
 import type {
@@ -25,7 +29,7 @@ const tabs = [
   { id: "search", label: "历史搜索" },
 ] as const;
 type InfoTab = typeof tabs[number]["id"];
-type Destination = "cookie" | "proxy" | "chat";
+type Destination = "cookie" | "proxy";
 type Navigate = (page: Destination) => void;
 
 function ConsoleLink({ page, go, ...props }: Omit<ButtonLinkProps, "href" | "onClick"> & {
@@ -272,23 +276,26 @@ function FileAction({ file, api }: { file: MuseFileInfo; api: ConsoleApi }) {
   </ButtonLink>;
 }
 
-function CopyRefButton({ sourceRef }: { sourceRef: string }) {
-  const [copied, setCopied] = useState(false);
-  if (!sourceRef) return null;
+function CopyValue({ text, path = false }: { text: string; path?: boolean }) {
+  const [result, setResult] = useState<"done" | "failed">();
+  useEffect(() => {
+    if (!result) return;
+    const timer = window.setTimeout(() => setResult(undefined), 1800);
+    return () => clearTimeout(timer);
+  }, [result]);
   async function copy() {
     try {
-      await navigator.clipboard.writeText(sourceRef);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      await writeClipboard(text);
+      setResult("done");
     } catch {
-      /* clipboard may be unavailable in non-HTTPS contexts */
+      setResult("failed");
     }
   }
   return (
-    <Button size="sm" variant="ghost" className="action-button" onClick={() => void copy()}
-      aria-label={`复制路径 ${sourceRef}`} title={sourceRef}>
-      {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-      {copied ? "已复制" : "复制路径"}
+    <Button size="sm" variant={path ? "ghost" : "outline"} className="action-button" onClick={() => void copy()}
+      aria-label={path ? `复制路径 ${text}` : undefined} title={path ? text : undefined}>
+      {result === "done" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+      <span aria-live="polite">{result === "done" ? "已复制" : result === "failed" ? "复制失败，重试" : path ? "复制路径" : "复制原文"}</span>
     </Button>
   );
 }
@@ -310,7 +317,7 @@ function SessionFiles({ items, api }: { items: MuseFileInfo[]; api: ConsoleApi }
             </div>
           </div>
           <div className="info-file-actions">
-            <CopyRefButton sourceRef={file.source_ref} />
+            {file.source_ref && <CopyValue text={file.source_ref} path />}
             <FileAction file={file} api={api} />
           </div>
         </li>
@@ -319,57 +326,141 @@ function SessionFiles({ items, api }: { items: MuseFileInfo[]; api: ConsoleApi }
   );
 }
 
-function SearchMatches({ hits, query, go }: { hits: MuseSearchHit[]; query: string; go: Navigate }) {
+export type HistorySearch = { scope: string; query: string; limit: number };
+
+function speaker(role: string) {
+  return role === "user" ? "你" : role === "assistant" ? "Muse" : role === "system" ? "系统" : role || "—";
+}
+
+function excerpt(text: string, match: RegExp) {
+  if (text.length <= 180) return text;
+  const start = Math.max(0, Math.min(text.search(match) - 60, text.length - 180));
+  return (start ? "…" : "") + text.slice(start, start + 180) + (start + 180 < text.length ? "…" : "");
+}
+
+function MessageContext({ hit, api, match, openChat }: {
+  hit: MuseSearchHit; api: ConsoleApi; match: RegExp; openChat: (id: SessionId) => void;
+}) {
+  // The cursor is exclusive. Reserve room for up to three events after the match.
+  const context = useResource(useCallback((signal: AbortSignal) =>
+    api.messages(hit.session_id, signal, { beforeSeq: hit.seq + 4, limit: 7 }), [api, hit.session_id, hit.seq]));
+  const target = useRef<HTMLLIElement>(null);
+  const rows = context.data ?? [];
+  const index = rows.findIndex((item) => item.seq === hit.seq && item.session_id === hit.session_id);
+  useLayoutEffect(() => {
+    const row = target.current;
+    if (!row?.parentElement) return;
+    const tall = row.clientHeight > row.parentElement.clientHeight;
+    const keyword = tall && row.querySelector("mark");
+    if (keyword) keyword.scrollIntoView({ block: "center" });
+    else row.scrollIntoView({ block: tall ? "start" : "center" });
+  }, [context.data]);
+  if (context.error) return <Trouble retry={() => void context.refresh()}>{errorText(context.error, "读取原文失败。")}</Trouble>;
+  if (!context.data) return <Busy>正在读取消息</Busy>;
+  if (index < 0) return <Trouble retry={() => void context.refresh()}>未找到这条消息，请重新搜索。</Trouble>;
+  const text = rows[index].text;
+  const keyword = text.matchAll(match).next().value;
+  return <>
+    <ol className="context-messages">
+      {rows.slice(Math.max(0, index - 3), index + 4).map((item) => {
+        const matched = item === rows[index];
+        return <li key={item.seq} aria-current={matched || undefined} ref={matched ? target : undefined}>
+          <div className="info-record-head">
+            <strong>{speaker(item.role)}{item.is_commentary && " · 过程"}</strong>
+            <InfoTime value={item.created_at} />
+          </div>
+          {item.text && <p>{matched && keyword
+            ? <>{text.slice(0, keyword.index)}<mark>{keyword[0]}</mark>{text.slice(keyword.index + keyword[0].length)}</>
+            : item.text}</p>}
+          {item.attachments.map((file, i) => <span className="context-file" key={i}><FileText size={14} />{file.filename}</span>)}
+        </li>;
+      })}
+    </ol>
+    <div className="context-actions">
+      {text && <CopyValue text={text} />}
+      <Button onClick={() => openChat(hit.session_id)}>进入对话<ArrowUpRight size={16} /></Button>
+    </div>
+  </>;
+}
+
+function SearchMatches({ hits, query, api, openChat, more, loading, onMore }: {
+  api: ConsoleApi; openChat: (id: SessionId) => void;
+  hits: MuseSearchHit[]; query: string; more: boolean; loading: boolean; onMore: () => void;
+}) {
   if (!hits.length) return <EmptyState icon={<Search size={22} />} title="未找到匹配消息">“{query}”</EmptyState>;
   const match = new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "giu");
   return (
     <>
       <div className="info-toolbar info-search-summary">
-        <p role="status">“{query}” <span aria-hidden="true">·</span> <b>{hits.length}</b> 条结果</p>
-        <ConsoleLink page="chat" go={go} size="sm" variant="ghost" className="action-button">
-          打开对话台<ArrowUpRight size={14} aria-hidden="true" />
-        </ConsoleLink>
+        <p role="status">“{query}” <span aria-hidden="true">·</span> 已显示 <b>{hits.length}</b> 条</p>
       </div>
       <ul className="info-list info-search-results">
         {hits.map((hit, index) => {
-          const title = hit.session_title || (hit.session_id === null ? "主对话" : "未命名对话");
+          const title = hit.session_id === null ? "主对话" : hit.session_title || "未命名对话";
           return (
             <li className="panel info-card" key={`${hit.session_id}:${hit.seq}:${index}`}>
               <div className="info-record-head">
                 <div className="info-record-title">
                   <span className="info-session-badge" title={title}>{title}</span>
-                  <span className="info-role">{hit.role === "user" ? "你" : hit.role === "assistant" ? "Muse"
-                    : hit.role === "system" ? "系统" : hit.role || "—"}</span>
+                  <span className="info-role">{speaker(hit.role)}</span>
                 </div>
                 {hit.created_at && <InfoTime value={hit.created_at} />}
               </div>
               <p className="info-snippet">
-                {hit.snippet.trim().split(match).map((text, part) => part % 2 ? <mark key={part}>{text}</mark> : text)}
+                {excerpt(hit.snippet.trim(), match).split(match).map((text, part) => part % 2 ? <mark key={part}>{text}</mark> : text)}
               </p>
+              <div className="search-hit-actions">
+                {hit.seq > 0 && <Sheet>
+                  <SheetTrigger asChild>
+                    <Button size="sm" variant="ghost"><BookOpenText size={15} />查看原文</Button>
+                  </SheetTrigger>
+                  <SheetContent className="context-sheet" aria-describedby={undefined}>
+                    <SheetTitle>{title}</SheetTitle>
+                    <MessageContext hit={hit} api={api} match={match} openChat={openChat} />
+                  </SheetContent>
+                </Sheet>}
+                <Button size="sm" variant="ghost" onClick={() => openChat(hit.session_id)}>
+                  进入对话<ArrowUpRight size={15} />
+                </Button>
+              </div>
             </li>
           );
         })}
       </ul>
+      {more && <Button size="sm" variant="outline" className="search-more" disabled={loading} onClick={onMore}>
+        {loading ? "正在加载…" : "显示更多结果"}
+      </Button>}
     </>
   );
 }
 
-export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; notify?: Notify }) {
+export function InfoPage({ api, go, notify, openChat, initialSearch, sessionRevision }: {
+  api: ConsoleApi; go: Navigate; notify: Notify; initialSearch?: HistorySearch; sessionRevision: number;
+  openChat: (id: SessionId, search: HistorySearch) => void;
+}) {
   const overview = useResource(api.infoOverview);
-  const [tab, setTab] = useState<InfoTab>("tasks");
-  const [visited, setVisited] = useState(() => new Set<InfoTab>(["tasks"]));
+  const [tab, setTab] = useState<InfoTab>(initialSearch ? "search" : "tasks");
+  const [visited, setVisited] = useState(() => new Set<InfoTab>([tab]));
   const [connectedOnly, setConnectedOnly] = useState(true);
-  const [fileSession, setFileSession] = useState<SessionId>(null);
+  const [fileKey, setFileKey] = useState(sessionKey(null));
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const [uploadedFiles, setUploadedFiles] = useState<MuseFileInfo[]>([]);
   const filePicker = useRef<HTMLInputElement>(null);
-  const [draft, setDraft] = useState("");
-  const [query, setQuery] = useState("");
+  const [draft, setDraft] = useState(initialSearch?.query ?? "");
+  const [query, setQuery] = useState(initialSearch?.query ?? "");
+  const [searchKey, setSearchKey] = useState(initialSearch?.scope ?? "all");
+  const [searchLimit, setSearchLimit] = useState(initialSearch?.limit ?? 15);
   const [searchError, setSearchError] = useState("");
   const searchField = useRef<HTMLInputElement>(null);
   const data = overview.data;
   const canQuery = !!data && (data.mock_mode || data.gateway.authenticated);
+  useLayoutEffect(() => {
+    if (tab !== "search" || !canQuery || !initialSearch) return;
+    const input = searchField.current;
+    if (window.matchMedia("(pointer: fine)").matches) input?.focus({ preventScroll: true });
+    input?.form?.scrollIntoView({ block: "nearest" });
+  }, [tab, canQuery, initialSearch]);
   const enabled = (id: InfoTab) => canQuery && visited.has(id);
 
   const tasks = useResource(api.infoTasks, enabled("tasks"));
@@ -379,13 +470,23 @@ export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; n
     connectedOnly, items: await api.infoConnectors(connectedOnly, signal),
   }), [api, connectedOnly]), enabled("connectors"));
   const activity = useResource(useCallback((signal: AbortSignal) => api.infoActivity(undefined, signal), [api]), enabled("activity"));
-  const sessions = useResource(api.chats, enabled("files"));
-  const files = useResource(useCallback((signal: AbortSignal) => api.infoFiles(fileSession, undefined, signal), [api, fileSession]),
-    enabled("files"));
-  const search = useResource(useCallback((signal: AbortSignal) => api.infoSearch(query, null, undefined, signal), [api, query]),
-    enabled("search") && !!query);
+  const sessions = useResource(useCallback((signal: AbortSignal) => api.chats(signal), [api, sessionRevision]),
+    enabled("files") || enabled("search"));
+  const sideSessions = sessions.data?.filter((session) => !session.is_main && session.session_id !== null) ?? [];
+  const sessionOptions = sideSessions.map((session) => [
+    sessionKey(session.session_id), sessionTitle(session) + (session.archived ? "（已归档）" : ""),
+  ] as const);
+  const fileSession = sideSessions.find((session) => sessionKey(session.session_id) === fileKey)?.session_id ?? null;
+  // After an upload, refresh the currently selected session, even if it changed in flight.
+  const files = useResource(useCallback((signal: AbortSignal) => api.infoFiles(fileSession, undefined, signal),
+    [api, fileSession, uploadedFiles]), enabled("files"));
+  const searchSession = searchKey === "all" ? null : sideSessions.find((session) => sessionKey(session.session_id) === searchKey)?.session_id;
+  const search = useResource(useCallback(async (signal: AbortSignal) => {
+    const result = await api.infoSearch(query, searchSession, Math.min(searchLimit + 1, 50), signal);
+    return { ...result, limit: searchLimit };
+  }, [api, query, searchSession, searchLimit]), enabled("search") && !!query && searchSession !== undefined);
   const active = { tasks, goals, mail, connectors, activity, files, search }[tab];
-  const busy = overview.loading || active.loading || (tab === "files" && sessions.loading);
+  const busy = overview.loading || active.loading || ((tab === "files" || tab === "search") && sessions.loading);
 
   function selectTab(next: InfoTab) {
     setTab(next);
@@ -396,7 +497,7 @@ export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; n
     void overview.refresh();
     if (!canQuery) return;
     void active.refresh();
-    if (tab === "files") void sessions.refresh();
+    if (tab === "files" || tab === "search") void sessions.refresh();
   }
 
   async function handleUploadFiles(selected: File[]) {
@@ -409,12 +510,11 @@ export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; n
         const seen = new Set(added.map((item) => item.source_ref || item.filename));
         return [...added, ...previous.filter((item) => !seen.has(item.source_ref || item.filename))];
       });
-      notify?.({
+      notify({
         title: `已上传 ${added.length} 个文件到 Muse 工作区`,
         description: added.map((item) => item.filename).slice(0, 3).join("、"),
         status: "success",
       });
-      void files.refresh();
     } catch (error) {
       setUploadError(errorText(error, "上传文件失败，请稍后重试。"));
     } finally {
@@ -431,7 +531,7 @@ export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; n
       return;
     }
     setSearchError("");
-    if (keyword !== query) setQuery(keyword);
+    if (keyword !== query) { setSearchLimit(15); setQuery(keyword); }
     else if (!search.loading) void search.refresh();
   }
 
@@ -465,21 +565,8 @@ export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; n
         const result = files.data?.session_id === fileSession ? files.data : undefined;
         return <>
           <div className="info-toolbar info-files-toolbar">
-            <label className="info-session-picker">
-              <span>会话</span>
-              <span className="info-select">
-                <select value={fileSession ?? ""} onChange={(event) => setFileSession(event.target.value || null)}
-                  disabled={!sessions.data}>
-                  <option value="">主对话</option>
-                  {sessions.data?.map((session) => !session.is_main && session.session_id !== null && (
-                    <option key={session.session_id} value={session.session_id}>
-                      {sessionTitle(session)}{session.archived ? "（已归档）" : ""}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown size={14} aria-hidden="true" />
-              </span>
-            </label>
+            <ConsoleSelect label="会话" value={sessionKey(fileSession)} onChange={setFileKey}
+              disabled={!sessions.data} options={[[sessionKey(null), "主对话"], ...sessionOptions]} />
             <input ref={filePicker} type="file" multiple hidden aria-label="上传文件到 Muse 工作区"
               onChange={(event) => {
                 const picked = Array.from(event.currentTarget.files ?? []);
@@ -509,17 +596,25 @@ export function InfoPage({ api, go, notify }: { api: ConsoleApi; go: Navigate; n
         </>;
       }
       case "search": {
-        const result = search.data?.query === query ? search.data : undefined;
+        const result = search.data?.query === query && search.data.session_id === searchSession ? search.data : undefined;
         return <>
           <form className="info-search-bar" role="search" onSubmit={submitSearch} noValidate>
-            <Input ref={searchField} type="search" aria-label="搜索关键词" placeholder="搜索对话内容"
+            <ConsoleSelect label="搜索范围" value={searchKey} disabled={!sessions.data}
+              options={[["all", "全部对话"], ...sessionOptions]}
+              onChange={(next) => { setSearchKey(next); setSearchLimit(15); }} />
+            <Input ref={searchField} type="search" label="搜索关键词" placeholder="搜索对话内容"
               autoComplete="off" required value={draft} error={searchError}
               leftIcon={<Search size={16} aria-hidden="true" />} classNames={{ field: "info-search-field" }}
-              onChange={(value) => { setDraft(value); setSearchError(""); }} />
-            <Button type="submit" className="action-button" disabled={search.loading && draft.trim() === query}>搜索</Button>
+              onChange={(value) => { setDraft(value); setSearchError(""); if (!value) setQuery(""); }} />
+            <Button type="submit" className="action-button" disabled={searchSession === undefined || search.loading && draft.trim() === query}>搜索</Button>
           </form>
-          {query && <InfoResults resource={{ ...search, data: result }} name="搜索结果" progress="正在搜索">
-            {(matches) => <SearchMatches hits={matches.hits} query={matches.query} go={go} />}
+          {!!sessions.error && <Trouble retry={() => void sessions.refresh()}>读取对话列表失败。</Trouble>}
+          {sessions.data && searchSession === undefined && <Trouble>该对话已不在列表中，请重新选择搜索范围。</Trouble>}
+          {query && searchSession !== undefined && <InfoResults resource={{ ...search, data: result }} name="搜索结果" progress="正在搜索">
+            {(matches) => <SearchMatches api={api} query={matches.query}
+              openChat={(id) => openChat(id, { scope: searchKey, query, limit: matches.limit })}
+              hits={matches.hits.slice(0, matches.limit)} more={matches.hits.length > matches.limit}
+              loading={search.loading} onMore={() => search.error ? void search.refresh() : setSearchLimit(Math.min(50, matches.limit + 15))} />}
           </InfoResults>}
         </>;
       }
