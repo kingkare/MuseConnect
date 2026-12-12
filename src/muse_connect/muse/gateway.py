@@ -28,7 +28,7 @@ from muse_cli import gateway as sdk
 from muse_cli.bridge import approval_row
 
 from muse_connect.config import Settings
-from muse_connect.core.formatter import strip_muse_placeholders
+from muse_connect.core.formatter import is_http_link, strip_muse_placeholders
 from muse_connect.models import (
     ApprovalChoice,
     ApprovalRequest,
@@ -58,6 +58,7 @@ from muse_connect.muse.base import (
     ProgressCallback,
     interjection_origin,
 )
+from muse_connect.muse.followups import FollowupMessage, ReplyWindows, followup_target
 from muse_connect.muse.media import (
     _MAX_UPLOAD_FILE_BYTES,
     _basename,
@@ -318,10 +319,23 @@ def _extract_choices(event: dict[str, Any]) -> list[MuseChoiceGroup]:
     return groups
 
 
-def _event_text(event: dict[str, Any]) -> str:
-    # Presentations supply files or widgets; their labels aren't another text reply.
-    if event.get("event_name") == "delta.presentation":
+def _presentation_link(event: dict[str, Any]) -> str:
+    payload = _object(event.get("payload"))
+    # muse-cli treats presentations without a role as assistant output.
+    if (
+        payload.get("kind") != "external_link"
+        or payload.get("role", "assistant") != "assistant"
+        or event.get("role", "assistant") != "assistant"
+    ):
         return ""
+    url = _text(_object(payload.get("data")).get("url"))
+    return url if is_http_link(url) else ""
+
+
+def _event_text(event: dict[str, Any]) -> str:
+    # Never turn widget labels or fallback Markdown into a second reply.
+    if event.get("event_name") == "delta.presentation":
+        return _presentation_link(event)
     text = _text(sdk_cli.fmt_event(event)["text"])
     if not text:
         return ""
@@ -463,16 +477,29 @@ def _parse_approval(value: Any, now_ms: int) -> tuple[ApprovalRequest, dict[str,
 
 
 class MuseGateway(MuseClient):
-    def __init__(self, settings: Settings, *, proxy_manager: ProxyManager | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        proxy_manager: ProxyManager | None = None,
+        profile_cookie: str | None = None,
+        expected_vm: str = "",
+    ) -> None:
         self.settings = settings
+        self._profile_cookie = profile_cookie
+        self._expected_vm = expected_vm
         self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._lock = asyncio.Lock()
         self._send_locks: WeakValueDictionary[str | None, asyncio.Lock] = WeakValueDictionary()
         self._turns: dict[str | None, _ActiveTurn] = {}
+        self._followups = ReplyWindows()
         self._gateway: sdk.Gateway | None = None
         self._gateway_proxy: str | None = None
+        self._quota_login: tuple[str, str] | None = None
         self._status = GatewayStatus(
-            cookie_present=bool(settings.muse_cookie.strip() or settings.cookies_file.is_file())
+            cookie_present=bool(
+                profile_cookie or settings.muse_cookie.strip() or settings.cookies_file.is_file()
+            )
         )
         self._node_id = os.environ.get("MUSE_NODE_ID") or secrets.token_hex(8)
         self._media_cache: OrderedDict[tuple, tuple[list[dict[str, Any]], list[Attachment]]] = (
@@ -503,6 +530,7 @@ class MuseGateway(MuseClient):
     def _close_sync(self) -> None:
         gw, self._gateway = self._gateway, None
         self._gateway_proxy = None
+        self._quota_login = None
         if gw is not None:
             gw.close()
         self._status = self._status.model_copy(update={"connected": False, "authenticated": False})
@@ -513,19 +541,33 @@ class MuseGateway(MuseClient):
         except (ProxyRequiredError, ProxyValidationError) as exc:
             raise MuseGatewayError(str(exc)) from exc
 
-    def _auth_candidate(self, path: Path, *, proxy: str | None) -> tuple[sdk.Gateway, str]:
+    def quota_login(self) -> tuple[str, str] | None:
+        # Keep the VM and its credential together. A CLI login can replace the
+        # service cookie file while the old socket is still serving requests.
+        return self._quota_login
+
+    def _auth_candidate(self, path: Path, *, proxy: str | None) -> tuple[sdk.Gateway, str, str]:
         try:
             cookies = _cookie_header(
                 parse_cookie_input("Cookie: " + sdk.load_cookies(os.fspath(path)))
             )
-            with _proxy_environment(proxy):
-                gw = _install_chunked_sender(
-                    sdk.Gateway(cookies, vm_id=os.environ.get("MUSE_VM_ID") or None)
-                )
         except MuseError:
             raise
         except Exception as exc:
             raise _upstream_error("连接", exc, opening=True) from None
+        return self._open_cookie(cookies, proxy=proxy, vm_id=os.environ.get("MUSE_VM_ID") or None)
+
+    def _open_cookie(
+        self, cookies: str, *, proxy: str | None, vm_id: str | None = None
+    ) -> tuple[sdk.Gateway, str, str]:
+        try:
+            with _proxy_environment(proxy):
+                gw = _install_chunked_sender(sdk.Gateway(cookies, vm_id=vm_id))
+        except Exception as exc:
+            raise _upstream_error("连接", exc, opening=True) from None
+        if self._expected_vm and self._expected_vm != gw.vm_id:
+            gw.close()
+            raise MuseAuthError("登录身份与已保存的 Muse 账号不符。")
 
         try:
             identity = self._identity(gw)
@@ -536,7 +578,7 @@ class MuseGateway(MuseClient):
                 raise error from None
             # The handshake has already authenticated; identity is display data.
             identity = ""
-        return gw, identity
+        return gw, identity, cookies
 
     @staticmethod
     def _identity(gw: sdk.Gateway) -> str:
@@ -549,7 +591,13 @@ class MuseGateway(MuseClient):
             or _text(data.get("muse_id"))
         )
 
-    def _stage_cookie(self, cookies: dict[str, str], *, proxy: str | None) -> tuple[sdk.Gateway, str]:
+    def _stage_cookie(
+        self,
+        cookies: dict[str, str],
+        *,
+        proxy: str | None,
+        validate_vm: Callable[[str], None] | None = None,
+    ) -> tuple[sdk.Gateway, str, str]:
         dest = self.settings.cookies_file
         candidate: Path | None = None
         try:
@@ -561,14 +609,16 @@ class MuseGateway(MuseClient):
                 if os.name == "posix":
                     os.fchmod(file.fileno(), 0o600)
                 file.write(_cookie_header(cookies) + "\n")
-            gw, identity = self._auth_candidate(candidate, proxy=proxy)
+            gw, identity, header = self._auth_candidate(candidate, proxy=proxy)
             try:
+                if validate_vm is not None:
+                    validate_vm(gw.vm_id)
                 os.replace(candidate, dest)
-            except OSError:
+            except BaseException:
                 gw.close()
                 raise
             candidate = None
-            return gw, identity
+            return gw, identity, header
         except OSError:
             raise MuseGatewayError("Muse Cookie 保存失败，请检查数据目录权限。") from None
         finally:
@@ -576,10 +626,15 @@ class MuseGateway(MuseClient):
                 with suppress(OSError):
                     candidate.unlink(missing_ok=True)
 
-    def _activate(self, gw: sdk.Gateway, identity: str, *, proxy: str | None) -> GatewayStatus:
+    def _activate(
+        self, gw: sdk.Gateway, identity: str, header: str, *, proxy: str | None
+    ) -> GatewayStatus:
+        if self._status.vm_id != gw.vm_id:
+            self._followups = ReplyWindows()
         self._close_sync()
         self._gateway = gw
         self._gateway_proxy = proxy
+        self._quota_login = (gw.vm_id, header)
         self._status = GatewayStatus(
             connected=True,
             authenticated=True,
@@ -598,10 +653,14 @@ class MuseGateway(MuseClient):
                 return self._gateway
             # A request can arrive after the policy changes but before the listener runs.
             self._close_sync()
-            if path.is_file():
-                gw, identity = self._auth_candidate(path, proxy=proxy)
+            if self._profile_cookie:
+                # The encrypted login belongs to this profile, never to the service VM.
+                gw, identity, header = self._open_cookie(self._profile_cookie, proxy=proxy)
+                self._expected_vm = gw.vm_id
+            elif path.is_file():
+                gw, identity, header = self._auth_candidate(path, proxy=proxy)
             elif self.settings.muse_cookie.strip():
-                gw, identity = self._stage_cookie(
+                gw, identity, header = self._stage_cookie(
                     parse_cookie_input(self.settings.muse_cookie), proxy=proxy
                 )
             else:
@@ -609,12 +668,14 @@ class MuseGateway(MuseClient):
         except MuseError as exc:
             self._close_sync()
             self._status = GatewayStatus(
-                cookie_present=path.is_file() or bool(self.settings.muse_cookie.strip()),
+                cookie_present=bool(
+                    self._profile_cookie or path.is_file() or self.settings.muse_cookie.strip()
+                ),
                 last_error=str(exc),
                 last_checked_at=utc_now(),
             )
             raise
-        self._activate(gw, identity, proxy=proxy)
+        self._activate(gw, identity, header, proxy=proxy)
         return gw
 
     def _rpc_failed(self, operation: str, exc: Exception) -> MuseError:
@@ -644,6 +705,13 @@ class MuseGateway(MuseClient):
         with suppress(MuseError):
             await self._work(self._ensure_gateway)
         return self._status.model_copy()
+
+    async def verify_profile(self) -> GatewayStatus:
+        def check() -> GatewayStatus:
+            self._ensure_gateway()
+            return self._status.model_copy()
+
+        return await self._work(check)
 
     async def close(self) -> None:
         await self._work(self._close_sync)
@@ -682,14 +750,16 @@ class MuseGateway(MuseClient):
 
         return await self._work(check)
 
-    async def update_cookie(self, raw_cookie: str) -> GatewayStatus:
+    async def update_cookie(
+        self, raw_cookie: str, *, validate_vm: Callable[[str], None] | None = None
+    ) -> GatewayStatus:
         cookies = parse_cookie_input(raw_cookie)
 
         def update() -> GatewayStatus:
             proxy = self._resolve_proxy()
-            gw, identity = self._stage_cookie(cookies, proxy=proxy)
+            gw, identity, header = self._stage_cookie(cookies, proxy=proxy, validate_vm=validate_vm)
             self._media_cache.clear()
-            return self._activate(gw, identity, proxy=proxy)
+            return self._activate(gw, identity, header, proxy=proxy)
 
         return await self._work(update)
 
@@ -807,7 +877,9 @@ class MuseGateway(MuseClient):
 
         return await self._serialized(load)
 
-    async def _message(self, event: dict[str, Any], session_id: str | None) -> MuseMessage | None:
+    async def _message(
+        self, event: dict[str, Any], session_id: str | None, *, origin: str | None = None
+    ) -> MuseMessage | None:
         role = _role(event)
         if role is None:
             return None
@@ -815,9 +887,16 @@ class MuseGateway(MuseClient):
         text = _event_text(event)
         attachments = await self._attachments(event, session_id)
         choices = _extract_choices(event)
-        if not text and not attachments and not choices:
+        if (
+            not text
+            and not attachments
+            and not choices
+            and not (origin and attachment_resources(event))
+        ):
             return None
-        return MuseMessage(
+        message_type = FollowupMessage if origin else MuseMessage
+        return message_type(
+            **({"origin": origin} if origin else {}),
             seq=_seq(event),
             message_id=_message_id(event),
             session_id=session_id,
@@ -996,6 +1075,7 @@ class MuseGateway(MuseClient):
         progress: list[str] = []
         found: dict[int, dict[str, Any]] = {}
         latest_assistant_seq: dict[str, int] = {}
+        user_seqs: set[int] = set()
         settled = False
         own_message_ids = turn.own_message_ids
 
@@ -1050,6 +1130,8 @@ class MuseGateway(MuseClient):
                 payload = _object(event.get("payload"))
                 role, text = _role(event), _event_text(event)
                 mid = _message_id(event)
+                if event.get("event_name") == "message.user":
+                    user_seqs.add(seq)
                 if role == "user" and mid and mid not in own_message_ids:
                     for prompt in turn.prompts:
                         if (
@@ -1064,21 +1146,24 @@ class MuseGateway(MuseClient):
                 target, push = sdk_cli.reply_relation(event, payload)
                 if push or (target and _text(target) not in own_message_ids):
                     continue
-                if not text and not attachment_resources(event) and not _extract_choices(event):
-                    continue
-                previous = found.get(seq)
-                found[seq] = event
-                if mid:
+                bubble = event.get("event_name") == "message.assistant"
+                has_content = text or attachment_resources(event) or _extract_choices(event)
+                # A link can quote an otherwise empty [[hatch_widget:...]] parent.
+                if mid and (bubble or has_content):
                     own_message_ids[mid] = own_message_ids.get(
                         _text(target), own_message_ids.get(mid, seq)
                     )
-                    if event.get("event_name") == "message.assistant":
-                        latest_assistant_seq[mid] = max(seq, latest_assistant_seq.get(mid, 0))
+                if not has_content:
+                    continue
+                previous = found.get(seq)
+                found[seq] = event
+                if mid and bubble:
+                    latest_assistant_seq[mid] = max(seq, latest_assistant_seq.get(mid, 0))
                 last_activity = loop.time()
-                if event.get("event_name") == "message.assistant":
+                if bubble or text:
                     last_text = last_activity
                 text_changed = bool(text) and (previous is None or _event_text(previous) != text)
-                if text_changed:
+                if bubble and text_changed:
                     if _explicit_commentary(event) or _streaming_draft(event):
                         progress.append(text)
                     if on_progress is not None:
@@ -1104,7 +1189,8 @@ class MuseGateway(MuseClient):
                 for seq, event in found.items()
             )
             has_media_event = any(
-                event.get("event_name") == "delta.presentation" or bool(attachment_resources(event))
+                (event.get("event_name") == "delta.presentation" and not _presentation_link(event))
+                or bool(attachment_resources(event))
                 for event in found.values()
             )
             media_ready = (
@@ -1138,6 +1224,17 @@ class MuseGateway(MuseClient):
         unique_files = {
             sdk.media_path(file.source_ref): file for msg in messages for file in msg.attachments
         }
+        if recipient := followup_target.get():
+            last_prompt = max(prompt.echo_seq for prompt in turn.prompts)
+            self._followups.remember(
+                session_id,
+                recipient,
+                baseline=baseline,
+                timeout=turn.timeout,
+                ids=set(own_message_ids),
+                last_prompt=last_prompt,
+                next_prompt=min((seq for seq in user_seqs if seq > last_prompt), default=None),
+            )
         return MuseReply(
             session_id=session_id,
             text="\n\n".join(msg.text for msg in messages if msg.text),
@@ -1151,6 +1248,9 @@ class MuseGateway(MuseClient):
             last_seq=max((msg.seq for msg in messages), default=0),
             timed_out=not settled,
         )
+
+    def followup_cursors(self) -> dict[str | None, int]:
+        return self._followups.cursors()
 
     async def poll_main_events(self, after_seq: int) -> list[MuseMessage]:
         # Legacy readers expect completed pushes even when an earlier draft exists.
@@ -1196,23 +1296,58 @@ class MuseGateway(MuseClient):
         messages = []
         safe_cursor = after_seq
         has_in_flight = False
-        for seq, event in sorted(pending.items()):
+        tracking = stop_at_draft and self._followups.active(session_id, after_seq=after_seq)
+        # Some streams finish a draft at a later sequence using the same message ID.
+        # A superseded draft must not block the cursor forever.
+        ordered = sorted(pending.items())
+        completed = {
+            mid: seq
+            for seq, event in ordered
+            if event.get("event_name") == "message.assistant"
+            and not _commentary(event)
+            and (mid := _message_id(event))
+        }
+        for seq, event in ordered:
             eligible = _role(event) == "assistant"
-            if eligible and not include_quoted:
-                # The SDK treats a self-reference as a push, leaving no external target.
-                target, _ = sdk_cli.reply_relation(event, _object(event.get("payload")))
-                eligible = not target
+            window = None
+            if tracking and event.get("event_name") == "message.user":
+                self._followups.user_message(session_id, seq)
+            if eligible and (tracking or not include_quoted):
+                target, push = sdk_cli.reply_relation(event, _object(event.get("payload")))
+                if tracking:
+                    window = self._followups.match(
+                        session_id, seq, _message_id(event), _text(target), push=push
+                    )
+                    # Track parent IDs even when only their link cards need a direct route.
+                    if window and window.target.links_only and not (
+                        event.get("event_name") == "delta.presentation" and _presentation_link(event)
+                    ):
+                        window = None
+                eligible = bool(window) or include_quoted or not target
             if eligible and stop_at_draft and _streaming_draft(event):
+                if completed.get(_message_id(event), 0) > seq:
+                    safe_cursor = seq
+                    continue
                 # Keep this sequence and any later events available for the next poll.
                 has_in_flight = True
                 break
+            if eligible and not _commentary(event):
+                origin = window.target.origin if window else None
+                message = await self._message(event, session_id, origin=origin)
+                if message is not None:
+                    if window:
+                        window.pending.add(seq)
+                    if window and len(message.attachments) < len(attachment_resources(event)):
+                        # A presentation can arrive before the generated file is downloadable.
+                        if not message.attachments and seq not in window.media_retries:
+                            window.media_retries.add(seq)
+                            has_in_flight = True
+                            break
+                        message.text = (
+                            message.text + "\n附件下载失败，请在 Muse 中查看原文件。"
+                        ).strip()
+                    messages.append(message)
             safe_cursor = seq
-            if (
-                eligible
-                and not _commentary(event)
-                and (message := await self._message(event, session_id)) is not None
-            ):
-                messages.append(message)
         return PollEventsResult(
             messages=messages, safe_cursor=safe_cursor, has_in_flight=has_in_flight
         )

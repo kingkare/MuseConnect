@@ -77,15 +77,15 @@ def _preview_png() -> bytes:
 
 
 class MockMuseGateway(MuseClient):
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, profile_id: str = "") -> None:
         self.settings = settings
         self._status = GatewayStatus(
             connected=True,
             authenticated=True,
             mock_mode=True,
             cookie_present=True,
-            vm_id="vm-mock-01",
-            identity="demo@muse.ai",
+            vm_id=f"vm-mock-{profile_id}" if profile_id else "vm-mock-01",
+            identity=f"demo-{profile_id[:6]}@muse.ai" if profile_id else "demo@muse.ai",
             last_checked_at=utc_now(),
         )
         self._seq = 0

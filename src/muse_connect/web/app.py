@@ -10,7 +10,7 @@ import os
 import re
 import shutil
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +57,7 @@ from muse_connect.proxy import (
     ProxyValidationError,
 )
 from muse_connect.store import StateStore
+from muse_connect.web.accounts import AccountManager, account_id
 from muse_connect.web.auth import token_matches, verify_admin_request
 
 if TYPE_CHECKING:
@@ -100,6 +101,7 @@ class _TokenRequest(BaseModel):
 
 class _CookieRequest(BaseModel):
     cookie: str
+    expected_vm: str | None = None
 
 
 class _TTSTestRequest(BaseModel):
@@ -317,17 +319,27 @@ def create_app(
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     compat = CompatEngine(context.settings, context.store, context.muse, context.router)
+    proxy_manager = context.proxy_manager or ProxyManager(context.settings)
+    accounts = AccountManager(context, proxy_manager)
+
+    @asynccontextmanager
+    async def account_lifespan(app: FastAPI):
+        async with compat.lifespan(lifespan)(app):
+            try:
+                yield
+            finally:
+                await accounts.close()
+
     app = FastAPI(
         title="MuseConnect",
         version=__version__,
-        lifespan=compat.lifespan(lifespan),
+        lifespan=account_lifespan,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
     )
     app.state.context = context
     settings = context.settings
-    proxy_manager = context.proxy_manager or ProxyManager(settings)
     context.proxy_manager = proxy_manager
     push_manager = context.push_manager or context.router.push_manager
     settings_manager = context.settings_manager or RuntimeSettingsManager(settings)
@@ -346,6 +358,41 @@ def create_app(
         verify_admin_request(request, settings, allow_query_token=True)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
+
+    async def selected(request: Request) -> AsyncIterator[AppContext]:
+        async with accounts.use(
+            account_id(request), stream=request.url.path == "/api/events"
+        ) as active:
+            yield active
+
+    @api.get("/accounts")
+    async def list_accounts() -> dict[str, Any]:
+        return {"accounts": await accounts.list()}
+
+    @api.post("/accounts")
+    async def add_account(request: Request) -> dict[str, Any]:
+        # Read the body manually so validation errors never echo credentials.
+        key = await accounts.save(await _read_settings_payload(request))
+        return {"id": key, "accounts": await accounts.list()}
+
+    @api.post("/accounts/{key}/{action}")
+    async def manage_account(key: str, action: str, request: Request) -> dict[str, Any]:
+        if action == "verify":
+            await accounts.verify(key)
+        elif action == "quota":
+            await accounts.refresh(key)
+        elif action == "rename":
+            await accounts.rename(key, (await _read_settings_payload(request)).get("label"))
+        elif action == "login":
+            await accounts.save(await _read_settings_payload(request), key)
+        elif action == "remove":
+            if key == account_id(request):
+                raise HTTPException(409, "请先切换到其他账号。")
+            await accounts.remove(key)
+        else:
+            raise HTTPException(404, "账号操作不存在。")
+        return {"id": key, "accounts": await accounts.list()}
+
     # The mock gateway starts with fresh chats each run. Keep its ownership
     # ledger in memory; real bridge IDs must survive a container restart.
     bridge_registry = (
@@ -423,7 +470,7 @@ def create_app(
         }
 
     @api.get("/status")
-    async def status() -> dict[str, Any]:
+    async def status(context: AppContext = Depends(selected)) -> dict[str, Any]:
         gateway = await context.muse.get_status()
         approvals = []
         if gateway.authenticated:
@@ -695,7 +742,7 @@ def create_app(
         return await adapter.sync_commands()
 
     @api.get("/info/overview")
-    async def info_overview() -> dict[str, Any]:
+    async def info_overview(context: AppContext = Depends(selected)) -> dict[str, Any]:
         gateway = await context.muse.get_status()
         muse = MuseOverviewInfo()
         if gateway.authenticated:
@@ -721,28 +768,39 @@ def create_app(
         }
 
     @api.get("/info/tasks")
-    async def info_tasks() -> dict[str, Any]:
+    async def info_tasks(context: AppContext = Depends(selected)) -> dict[str, Any]:
         return {"tasks": await context.muse.list_tasks()}
 
     @api.get("/info/goals")
-    async def info_goals() -> dict[str, Any]:
+    async def info_goals(context: AppContext = Depends(selected)) -> dict[str, Any]:
         return {"goals": await context.muse.list_goals()}
 
     @api.get("/info/mail")
-    async def info_mail(limit: int = Query(10, ge=1, le=50)) -> MuseMailInfo:
+    async def info_mail(
+        limit: int = Query(10, ge=1, le=50),
+        context: AppContext = Depends(selected),
+    ) -> MuseMailInfo:
         return await context.muse.get_mail_info(limit=limit)
 
     @api.get("/info/connectors")
-    async def info_connectors(connected_only: bool = Query(True)) -> dict[str, Any]:
+    async def info_connectors(
+        connected_only: bool = Query(True),
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         return {"connectors": await context.muse.list_connectors(connected_only=connected_only)}
 
     @api.get("/info/activity")
-    async def info_activity(limit: int = Query(15, ge=1, le=50)) -> dict[str, Any]:
+    async def info_activity(
+        limit: int = Query(15, ge=1, le=50),
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         return {"activities": await context.muse.list_cloud_activity(limit=limit)}
 
     @api.get("/info/files")
     async def info_files(
-        session_id: str | None = None, limit: int = Query(20, ge=1, le=100)
+        session_id: str | None = None,
+        limit: int = Query(20, ge=1, le=100),
+        context: AppContext = Depends(selected),
     ) -> dict[str, Any]:
         session_id = session_id or None
         return {
@@ -751,7 +809,10 @@ def create_app(
         }
 
     @api.post("/info/files/upload")
-    async def upload_info_files(request: Request) -> dict[str, Any]:
+    async def upload_info_files(
+        request: Request,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         content_type = request.headers.get("content-type", "").partition(";")[0].strip().lower()
         if content_type != "multipart/form-data":
             raise HTTPException(415, "请使用 multipart/form-data 上传文件。")
@@ -759,8 +820,8 @@ def create_app(
             files = form.getlist("files")
             if not files or any(not isinstance(file, UploadFile) for file in files):
                 raise HTTPException(400, "请选择要上传的文件。")
-            saved = await run_in_threadpool(_save_uploads, files, settings.media_dir)
-        media_dir = settings.media_dir.resolve()
+            saved = await run_in_threadpool(_save_uploads, files, context.settings.media_dir)
+        media_dir = context.settings.media_dir.resolve()
         uploaded = []
         for item in saved:
             if not item.local_path:
@@ -789,6 +850,7 @@ def create_app(
         q: str = Query(""),
         session_id: str | None = None,
         limit: int = Query(15, ge=1, le=50),
+        context: AppContext = Depends(selected),
     ) -> dict[str, Any]:
         query = q.strip()
         if not query:
@@ -915,11 +977,15 @@ def create_app(
         raise HTTPException(503, "当前 Muse 监听器暂不支持立即轮询。")
 
     @api.post("/cookie")
-    async def update_cookie(body: _CookieRequest) -> dict[str, Any]:
+    async def update_cookie(request: Request) -> dict[str, Any]:
+        try:
+            body = _CookieRequest.model_validate(await _read_settings_payload(request))
+        except ValidationError:
+            raise HTTPException(422, "请提交有效的 Muse Cookie。") from None
         if not body.cookie.strip():
             raise HTTPException(400, "请输入包含 hatch_sess 的 Muse Cookie。")
         try:
-            gateway = await context.muse.update_cookie(body.cookie)
+            gateway = await accounts.update_service(body.cookie, body.expected_vm)
         except ValueError as exc:
             raise HTTPException(400, "Cookie 格式有误，请检查 hatch_sess。") from exc
         except MuseAuthError:
@@ -937,7 +1003,10 @@ def create_app(
         return {"ok": True, "gateway": gateway}
 
     @api.get("/chats")
-    async def chats(include_archived: bool = False) -> dict[str, Any]:
+    async def chats(
+        include_archived: bool = False,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         read_all = getattr(context.muse, "list_console_sessions", None)
         return {
             "sessions": await read_all() if include_archived and read_all else await context.muse.list_sessions(),
@@ -945,7 +1014,10 @@ def create_app(
         }
 
     @api.post("/chats")
-    async def create_chat(body: _CreateChatRequest) -> dict[str, Any]:
+    async def create_chat(
+        body: _CreateChatRequest,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         session = await context.muse.create_session(body.title)
         await context.store.record_activity(
             kind="session", title="已新建侧边对话", channel="web", session_id=session.session_id
@@ -953,7 +1025,10 @@ def create_app(
         return {"session": session}
 
     @api.post("/chats/action")
-    async def chat_action(body: _ChatActionRequest) -> dict[str, Any]:
+    async def chat_action(
+        body: _ChatActionRequest,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         read_all = getattr(context.muse, "list_console_sessions", None)
         update = getattr(context.muse, "update_session", None)
         if not read_all or not update:
@@ -969,11 +1044,14 @@ def create_app(
         if current.archived != (action == "unarchive"):
             raise HTTPException(409, "该对话的归档状态已变化，请刷新后再试。")
         if action == "archive":
-            refresh_acp_threads()
-            if any(b.muse_session_id == sid for b in await context.store.list_bindings()):
-                raise HTTPException(409, "该对话仍绑定 IM 聊天，请先切换绑定。")
-            if sid in context.acp_threads or any(row["session_id"] == sid for row in await compat.sessions.visible()):
-                raise HTTPException(409, "该对话正由 ACP 或 API 使用，请先结束对应会话。")
+            if context is app.state.context:
+                refresh_acp_threads()
+                if any(b.muse_session_id == sid for b in await context.store.list_bindings()):
+                    raise HTTPException(409, "该对话仍绑定 IM 聊天，请先切换绑定。")
+                if sid in context.acp_threads or any(
+                    row["session_id"] == sid for row in await compat.sessions.visible()
+                ):
+                    raise HTTPException(409, "该对话正由 ACP 或 API 使用，请先结束对应会话。")
             if context.router.session_busy(sid):
                 raise HTTPException(409, "Muse 正在回复，请稍后归档。")
 
@@ -1008,6 +1086,7 @@ def create_app(
         session_id: str | None = None,
         limit: int = Query(40, ge=1),
         before_seq: int | None = Query(None, ge=1),
+        context: AppContext = Depends(selected),
     ) -> dict[str, Any]:
         session_id = session_id or None
         if before_seq is None:
@@ -1017,14 +1096,17 @@ def create_app(
             if read_before is None:
                 raise HTTPException(501, "当前网关未提供历史消息分页。")
             history = await read_before(session_id, limit, before_seq=before_seq)
-        media_dir = settings.media_dir.resolve()
+        media_dir = context.settings.media_dir.resolve()
         return {
             "session_id": session_id,
             "messages": [_message_json(message, media_dir) for message in history],
         }
 
     @api.post("/chat/send")
-    async def send_chat(request: Request) -> dict[str, Any]:
+    async def send_chat(
+        request: Request,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         body, attachments = await _read_send(request, context)
         reply = await context.router.send_from_web(
             body.text,
@@ -1033,16 +1115,20 @@ def create_app(
             interject=settings.muse_interject_enabled,
         )
         return {
-            "reply": _reply_json(reply, settings.media_dir.resolve()),
+            "reply": _reply_json(reply, context.settings.media_dir.resolve()),
             "interjected": reply.interjected,
         }
 
     @api.get("/approvals")
-    async def approvals() -> dict[str, Any]:
+    async def approvals(context: AppContext = Depends(selected)) -> dict[str, Any]:
         return {"approvals": await context.muse.list_pending_approvals()}
 
     @api.post("/approvals/{approval_id}/decide")
-    async def decide_approval(approval_id: str, body: _DecisionRequest) -> dict[str, Any]:
+    async def decide_approval(
+        approval_id: str,
+        body: _DecisionRequest,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         if not body.decision.strip():
             raise HTTPException(400, "请选择审批决定。")
         approval = await context.router.decide_approval(
@@ -1051,11 +1137,14 @@ def create_app(
         return {"approval": approval}
 
     @api.get("/activities")
-    async def activities(limit: int = Query(100, ge=1)) -> dict[str, Any]:
+    async def activities(
+        limit: int = Query(100, ge=1),
+        context: AppContext = Depends(selected),
+    ) -> dict[str, Any]:
         return {"activities": await context.store.list_activities(limit)}
 
     @app.get("/api/events", dependencies=[Depends(require_stream_admin)])
-    async def events() -> StreamingResponse:
+    async def events(context: AppContext = Depends(selected)) -> StreamingResponse:
         return StreamingResponse(
             _activity_stream(context.store),
             media_type="text/event-stream",
@@ -1067,8 +1156,11 @@ def create_app(
         )
 
     @app.get("/api/media/{filename}", dependencies=[Depends(require_stream_admin)])
-    async def media(filename: str) -> FileResponse:
-        path = _path_inside(settings.media_dir.resolve(), filename)
+    async def media(
+        filename: str,
+        context: AppContext = Depends(selected),
+    ) -> FileResponse:
+        path = _path_inside(context.settings.media_dir.resolve(), filename)
         if not path.is_file():
             raise HTTPException(404, "文件不存在。")
         mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -1088,7 +1180,10 @@ def create_app(
         )
 
     @api.post("/mock/trigger")
-    async def mock_trigger(body: _MockRequest) -> dict[str, bool]:
+    async def mock_trigger(
+        body: _MockRequest,
+        context: AppContext = Depends(selected),
+    ) -> dict[str, bool]:
         if not settings.muse_connect_mock:
             raise HTTPException(404, "模拟模式未启用。")
         muse = cast("MockMuseGateway", context.muse)
