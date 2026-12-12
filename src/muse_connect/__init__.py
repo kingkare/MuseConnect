@@ -1,3 +1,3 @@
 """MuseConnect: Self-hosted bridge for Meta muse.ai."""
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
