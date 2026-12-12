@@ -80,7 +80,7 @@ function InfoSnapshot({ data, canQuery, go }: { data: InfoOverview; canQuery: bo
             {muse.identity && muse.vm_id && <p className="info-kpi-detail technical">{muse.vm_id}</p>}
           </> : (
             <ConsoleLink page="cookie" go={go} size="sm" variant="ghost" className="info-inline-link info-kpi-value"
-              aria-label="Muse 未认证，打开 Cookie 凭证">
+              aria-label="Muse 未认证，打开账号管理">
               未认证<ArrowUpRight size={14} aria-hidden="true" />
             </ConsoleLink>
           )}

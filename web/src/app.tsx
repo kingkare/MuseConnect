@@ -5,13 +5,15 @@ import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/a
 import { Button } from "@/components/motion/button/base";
 import { Busy, GateCard, Trouble } from "@/components/console/primitives";
 import { Shell, usePage } from "@/components/console/shell";
+import { AccountMenu, useAccounts } from "@/components/console/accounts";
 import { sessionKey, useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource } from "@/hooks/use-resource";
 import { useTheme } from "@/hooks/use-theme";
-import { ApiError, createApi, errorText, health, TOKEN_KEY, verify } from "@/lib/api";
+import { ACCOUNT_KEY, ApiError, createApi, errorText, health, SERVICE_ACCOUNT, TOKEN_KEY, verify } from "@/lib/api";
 import { isImChannel } from "@/lib/channels";
 import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
 import type { HistorySearch } from "@/pages/info";
+import type { AccountDrafts } from "@/pages/chat";
 import { OverviewPage } from "@/pages/overview";
 
 const AboutPage = lazy(() => import("@/pages/about").then(({ AboutPage }) => ({ default: AboutPage })));
@@ -27,16 +29,19 @@ const PushPage = lazy(() => import("@/pages/push").then(({ PushPage }) => ({ def
 const SettingsPage = lazy(() => import("@/pages/settings").then(({ SettingsPage }) => ({ default: SettingsPage })));
 
 function Console({
-  healthInfo, token, onLogout, onExpired, appearance,
+  healthInfo, token, onLogout, onExpired, appearance, accountId, selectAccount, drafts,
 }: {
   healthInfo: Health;
   token: string;
   onLogout: () => void;
   onExpired: () => void;
   appearance: ReturnType<typeof useTheme>;
+  accountId: string;
+  selectAccount: (id: string) => void;
+  drafts: AccountDrafts;
 }) {
   const { toasts, showToast: notify, dismissToast, pause, resume } = useAnimatedToastStack({ limit: 4 });
-  const api = useMemo(() => createApi(token), [token]);
+  const api = useMemo(() => createApi(token, accountId), [token, accountId]);
   const status = useResource(api.status);
   const approvals = useResource(api.approvals);
   const [updateRequest, setUpdateRequest] = useState({ force: false });
@@ -47,8 +52,14 @@ function Console({
   const onDirtyChange = useCallback((dirty: boolean) => { settingsDirty.current = dirty; }, []);
   const confirmLeave = useCallback(() => !settingsDirty.current || window.confirm("系统设置尚未保存，确定放弃修改并离开？"), []);
   const { page, go } = usePage(confirmLeave);
+  const accounts = useAccounts(api, notify, selectAccount, confirmLeave, page === "cookie" || page === "overview");
+  const missingAccount = accountId !== SERVICE_ACCOUNT && !!accounts.data && !accounts.current;
+  const refreshAccounts = accounts.refresh;
+  useEffect(() => {
+    if (missingAccount) drafts.delete(accountId);
+  }, [accountId, missingAccount, drafts]);
   const [chatVisited, setChatVisited] = useState(page === "chat");
-  const [chatKey, setChatKey] = useState(sessionKey(null));
+  const [chatKey, setChatKey] = useState(drafts.get(accountId)?.selected ?? sessionKey(null));
   const [historySearch, setHistorySearch] = useState<HistorySearch>();
   const refreshStatus = status.refresh;
   const refreshApprovals = approvals.refresh;
@@ -90,8 +101,9 @@ function Console({
 
   const handleActivity = useCallback((event: ActivityEvent) => {
     if (event.kind === "approval" || event.kind === "auth") void refreshApprovals();
+    if (event.kind === "auth") void refreshAccounts();
     if (event.kind === "auth" || event.kind === "channel" || event.kind === "network") void refreshStatus();
-  }, [refreshApprovals, refreshStatus]);
+  }, [refreshAccounts, refreshApprovals, refreshStatus]);
   const handleReconnect = useCallback(() => {
     void refreshStatus();
     void refreshApprovals();
@@ -113,11 +125,17 @@ function Console({
   const connectedChannels = status.data?.channels.filter(({ channel, enabled, connected }) =>
     isImChannel(channel) && enabled && connected).length;
 
+  if (missingAccount) return <GateCard>
+    <Trouble>上次使用的 Muse 账号已移除，请重新选择。</Trouble>
+    <Button onClick={() => { go("cookie"); selectAccount(SERVICE_ACCOUNT); }}>进入账号管理</Button>
+  </GateCard>;
+
   return <>
     <Shell page={page} go={go} pending={pending} connectedChannels={connectedChannels} stream={live.state}
+      accountMenu={<AccountMenu accounts={accounts} manage={() => go("cookie")} />}
       version={healthInfo.version} hasUpdate={!!updateCheck.data?.has_update && !updateCheck.data.error} {...appearance}
       onLogout={healthInfo.auth_required ? () => { if (confirmLeave()) onLogout(); } : undefined}>
-      {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} />}
+      {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} accounts={accounts} />}
       <Suspense fallback={<Busy>正在载入页面</Busy>}>
         {page === "info" && <InfoPage api={api} go={go} notify={notify} initialSearch={historySearch} sessionRevision={live.sessionRevision}
           openChat={(id, search) => {
@@ -127,7 +145,9 @@ function Console({
           }} />}
         {page === "acp" && <AcpPage api={api} notify={notify} />}
         {page === "api-access" && <ApiAccessPage api={api} notify={notify} go={go} />}
-        {page === "cookie" && <CookiePage status={status} api={api} notify={notify} onUpdated={() => void refreshApprovals()} />}
+        {page === "cookie" && <CookiePage accounts={accounts} api={api} notify={notify} mock={healthInfo.mock_mode}
+          onRemoved={(id) => drafts.delete(id)}
+          onUpdated={() => { void refreshStatus(); void refreshApprovals(); }} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "push" && <PushPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
         {page === "settings" && <SettingsPage api={api} notify={notify} channels={status.data?.channels} onDirtyChange={onDirtyChange}
@@ -149,7 +169,7 @@ function Console({
         {page === "activity" && <ActivityPage live={live} />}
         {(chatVisited || page === "chat") && (
           <div className="chat-route" hidden={page !== "chat"}>
-            <ChatPage api={api} live={live} active={page === "chat"} notify={notify}
+            <ChatPage api={api} live={live} active={page === "chat"} notify={notify} drafts={drafts}
               selectedKey={chatKey} onSelect={(key) => {
                 setChatKey(key);
                 setHistorySearch(undefined);
@@ -213,6 +233,12 @@ function SignIn({ onSignIn, initialError }: { onSignIn: (token: string) => void;
 
 export function App() {
   const appearance = useTheme();
+  const drafts = useRef<AccountDrafts>(new Map());
+  const [accountId, setAccountId] = useState(() => sessionStorage.getItem(ACCOUNT_KEY) || SERVICE_ACCOUNT);
+  const selectAccount = useCallback((id: string) => {
+    sessionStorage.setItem(ACCOUNT_KEY, id);
+    setAccountId(id);
+  }, []);
   const [info, setInfo] = useState<Health>();
   const [token, setToken] = useState<string | null>(null);
   const [bootError, setBootError] = useState("");
@@ -257,11 +283,17 @@ export function App() {
     setToken(verified);
   };
   const logout = useCallback(() => {
+    drafts.current.clear();
+    sessionStorage.removeItem(ACCOUNT_KEY);
+    setAccountId(SERVICE_ACCOUNT);
     localStorage.removeItem(TOKEN_KEY);
     setSignInError("");
     setToken(null);
   }, []);
   const expire = useCallback(() => {
+    drafts.current.clear();
+    sessionStorage.removeItem(ACCOUNT_KEY);
+    setAccountId(SERVICE_ACCOUNT);
     localStorage.removeItem(TOKEN_KEY);
     setSignInError("管理员 Token 已失效，请重新登录。");
     setToken(null);
@@ -279,7 +311,8 @@ export function App() {
       ) : token === null ? (
         <SignIn onSignIn={signIn} initialError={signInError} />
       ) : (
-        <Console healthInfo={info} token={token} onLogout={logout} onExpired={expire} appearance={appearance} />
+        <Console key={accountId} accountId={accountId} selectAccount={selectAccount} drafts={drafts.current}
+          healthInfo={info} token={token} onLogout={logout} onExpired={expire} appearance={appearance} />
       )}
     </MotionConfig>
   );

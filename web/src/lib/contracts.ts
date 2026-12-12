@@ -22,6 +22,28 @@ export interface GatewayStatus {
   last_checked_at: string | null;
 }
 
+export interface MuseQuota {
+  plan: string;
+  used_percent: number;
+  remaining_percent: number;
+  resets_at: string | null;
+  topup_balance: number | null;
+  topup_total: number | null;
+  checked_at: string;
+}
+
+export interface MuseAccount {
+  id: string;
+  label: string;
+  vm_id: string;
+  identity: string;
+  authenticated: boolean | null;
+  cookie_present: boolean;
+  last_checked_at: string | null;
+  quota: MuseQuota | null;
+  quota_error: string;
+}
+
 export interface ChannelStatus {
   channel: ChannelType;
   enabled: boolean;

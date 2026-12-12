@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
-  Activity, BellRing, ChevronRight, Compass, Info, KeyRound, LayoutGrid, LogOut, Menu, MessageSquare,
-  Monitor, Moon, Network, Plug, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun,
+  Activity, BellRing, ChevronRight, Compass, Info, LayoutGrid, LogOut, Menu, MessageSquare,
+  Monitor, Moon, Network, Plug, ShieldCheck, SlidersHorizontal, SquareTerminal, Sun, UsersRound,
 } from "lucide-react";
 import { motion } from "motion/react";
 import { Button } from "@/components/motion/button/base";
@@ -26,7 +26,7 @@ const navGroups = [
   ] },
   { id: "system", title: "系统", items: [
     { id: "settings", path: "/settings", title: "系统设置", icon: SlidersHorizontal },
-    { id: "cookie", path: "/cookie", title: "Cookie 凭证", icon: KeyRound },
+    { id: "cookie", path: "/cookie", title: "账号管理", icon: UsersRound },
     { id: "proxy", path: "/proxy", title: "网络代理", icon: Network },
     { id: "about", path: "/about", title: "关于与更新", icon: Info },
   ] },
@@ -83,6 +83,7 @@ const themeOptions = [
 
 interface ShellProps {
   children: ReactNode;
+  accountMenu: ReactNode;
   page: Page;
   go: (next: Page) => void;
   stream: StreamState;
@@ -96,7 +97,7 @@ interface ShellProps {
 }
 
 export function Shell({
-  children, page, go, stream, pending, connectedChannels, version, hasUpdate, theme, setTheme, onLogout,
+  children, accountMenu, page, go, stream, pending, connectedChannels, version, hasUpdate, theme, setTheme, onLogout,
 }: ShellProps) {
   const [drawer, setDrawer] = useState(false);
   const workspace = useRef<HTMLElement>(null);
@@ -183,6 +184,7 @@ export function Shell({
             <span className="breadcrumb-page">{pageTitle}</span>
           </div>
           <div className="topbar-end">
+            {accountMenu}
             <StreamIndicator state={stream} />
             <span className="version" aria-label={`版本 ${version}`}>{versionLabel(version)}</span>
             {hasUpdate && <a className="update-pill" href="/about" onClick={(event) => navigate(event, "about")}>有新版本</a>}

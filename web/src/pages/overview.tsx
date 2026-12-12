@@ -5,10 +5,11 @@ import {
 } from "lucide-react";
 import { Button, ButtonLink } from "@/components/motion/button/base";
 import { Badge, Busy, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
+import { quotaStale, remaining, type Accounts } from "@/components/console/accounts";
 import { useResource, type Resource } from "@/hooks/use-resource";
 import { errorText, type ConsoleApi } from "@/lib/api";
 import { channelLabel, channelState, imChannels, imPlatforms } from "@/lib/channels";
-import type { ChannelStatus, GatewayStatus, ImChannel, Status } from "@/lib/contracts";
+import type { ChannelStatus, GatewayStatus, ImChannel, MuseAccount, Status } from "@/lib/contracts";
 import { cookieStatus, stampLabel, timeLabel } from "@/lib/presentation";
 import { ttsProviderLabels } from "@/lib/settings-fields";
 
@@ -37,7 +38,9 @@ function SignalMap({ connected, channels }: { connected: boolean; channels: Chan
   );
 }
 
-function Gateway({ gateway, channels }: { gateway: GatewayStatus; channels: ChannelStatuses }) {
+function Gateway({ gateway, channels, account, manage }: {
+  gateway: GatewayStatus; channels: ChannelStatuses; account?: MuseAccount; manage: () => void;
+}) {
   const cookie = cookieStatus(gateway);
   return (
     <section className="gateway-panel" aria-labelledby="gateway-title">
@@ -62,6 +65,14 @@ function Gateway({ gateway, channels }: { gateway: GatewayStatus; channels: Chan
         <SignalMap connected={gateway.connected} channels={channels} />
       </div>
       {gateway.last_error && <div className="gateway-error" role="alert"><CircleAlert size={16} />{gateway.last_error}</div>}
+      {account?.quota && <button type="button" className="gateway-quota" onClick={manage}>
+        <span>{gateway.mock_mode ? "模拟周额度" : "本周剩余"}{quotaStale(account) ? "（上次）" : ""}</span>
+        <span className="quota-track"><span style={{ width: `${account.quota.remaining_percent}%` }} /></span>
+        <strong>{remaining(account)}</strong>
+      </button>}
+      {!account?.quota && account?.quota_error && <button type="button" className="gateway-quota" onClick={manage}>
+        周额度读取失败 · 查看详情
+      </button>}
       <div className="gateway-foot">
         <span>上次检查</span>
         {gateway.last_checked_at
@@ -138,7 +149,7 @@ function DataRow({ name, children }: { name: string; children: ReactNode }) {
 }
 
 const voiceMode = { auto: "跟随语音输入", on: "始终发送语音", off: "仅发送文字" };
-type SettingsPage = "push" | "proxy" | "settings";
+type SettingsPage = "push" | "proxy" | "settings" | "cookie";
 type GoToSettings = (page: SettingsPage) => void;
 
 function SettingsLink({ page, go, children }: { page: SettingsPage; go: GoToSettings; children: ReactNode }) {
@@ -220,15 +231,17 @@ function Capabilities({ status, go }: { status: Status; go: GoToSettings }) {
   );
 }
 
-export function OverviewPage({ status, api, notify, go }: {
-  status: Resource<Status>; api: ConsoleApi; notify: Notify; go: GoToSettings;
+export function OverviewPage({ status, api, notify, go, accounts }: {
+  status: Resource<Status>; api: ConsoleApi; notify: Notify; go: GoToSettings; accounts: Accounts;
 }) {
+  const account = accounts.current;
   const [triggering, setTriggering] = useState<"proactive" | "approval" | null>(null);
   const data = status.data;
   const channels = new Map(data?.channels.map((channel) => [channel.channel, channel]));
   // Status lists registered adapters; settings also report platforms with no adapter running.
   const missing = data ? imChannels.filter((channel) => !channels.has(channel)) : [];
   const settings = useResource(api.getSettings, missing.length > 0);
+  const refreshing = status.loading || settings.loading || accounts.refreshing.has(api.accountId);
   for (const channel of missing) {
     const configured = settings.data?.channels[channel];
     if (configured) channels.set(channel, { channel, enabled: configured.enabled, connected: false, detail: "", extra: {} });
@@ -236,6 +249,7 @@ export function OverviewPage({ status, api, notify, go }: {
 
   function refresh() {
     void status.refresh();
+    if (account?.cookie_present) void accounts.quota(account.id);
     if (missing.length) void settings.refresh();
   }
 
@@ -258,14 +272,14 @@ export function OverviewPage({ status, api, notify, go }: {
         {status.updatedAt && <span className="refreshed" title={stampLabel(status.updatedAt)}>
           更新于 <time dateTime={new Date(status.updatedAt).toISOString()}>{timeLabel(status.updatedAt)}</time>
         </span>}
-        <Button variant="outline" size="sm" className="action-button" onClick={refresh} disabled={status.loading || settings.loading}>
-          <RefreshCw size={15} className={status.loading || settings.loading ? "motion-safe:animate-spin" : ""} />刷新
+        <Button variant="outline" size="sm" className="action-button" onClick={refresh} disabled={refreshing}>
+          <RefreshCw size={15} className={refreshing ? "motion-safe:animate-spin" : ""} />刷新
         </Button>
       </PageHeading>
       {!!status.error && <Trouble retry={() => void status.refresh()}>{errorText(status.error, "读取网关状态失败。")}</Trouble>}
       {!data && status.loading && <Busy>正在读取网关状态</Busy>}
       {data && <>
-        <Gateway gateway={data.gateway} channels={channels} />
+        <Gateway gateway={data.gateway} channels={channels} account={account} manage={() => go("cookie")} />
         <ImOverview channels={channels} api={api} notify={notify} go={go} />
         <Capabilities status={data} go={go} />
         {data.mock_mode && (

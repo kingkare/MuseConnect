@@ -1,6 +1,6 @@
 import type {
   AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, ChatSendResponse, CompatCleanupResponse, CompatStatus,
-  GatewayStatus, Health, InfoOverview, MuseActivityInfo,
+  GatewayStatus, Health, InfoOverview, MuseAccount, MuseActivityInfo,
   MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
   MuseSearchHit, MuseSession, MuseTaskInfo, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
   PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, SettingsUpdateResponse,
@@ -8,6 +8,10 @@ import type {
 } from "./contracts";
 
 export const TOKEN_KEY = "muse_connect_admin_token";
+export const ACCOUNT_KEY = "muse_connect_profile";
+export const SERVICE_ACCOUNT = "default";
+export type AccountAction = "verify" | "quota" | "login" | "rename" | "remove";
+type AccountResponse = { id: string; accounts: MuseAccount[] };
 export type ChatAction = "rename" | "pin" | "unpin" | "archive" | "unarchive";
 
 export class ApiError extends Error {
@@ -57,23 +61,38 @@ function withToken(url: URL, token: string) {
   return url.pathname + url.search;
 }
 
-export function createApi(token: string) {
-  const get = <T>(path: string, signal?: AbortSignal) => request<T>(path, token, { signal });
-  const post = <T>(path: string, body: object) => request<T>(path, token, json("POST", body));
-  const put = <T>(path: string, body: object) => request<T>(path, token, json("PUT", body));
+export function createApi(token: string, accountId = SERVICE_ACCOUNT) {
+  function scoped<T>(path: string, options: RequestInit) {
+    const headers = new Headers(options.headers);
+    if (accountId !== SERVICE_ACCOUNT) headers.set("X-Muse-Account", accountId);
+    return request<T>(path, token, { ...options, headers });
+  }
+  const get = <T>(path: string, signal?: AbortSignal) => scoped<T>(path, { signal });
+  const post = <T>(path: string, body: object) => scoped<T>(path, json("POST", body));
+  const put = <T>(path: string, body: object) => scoped<T>(path, json("PUT", body));
+  function streamUrl(url: URL) {
+    if (accountId !== SERVICE_ACCOUNT) url.searchParams.set("account", accountId);
+    else url.searchParams.delete("account");
+    return withToken(url, token);
+  }
   function mediaUrl(path: string | null | undefined) {
     if (!path) return undefined;
     try {
       const url = new URL(path, location.origin);
       // Only forward the administrator token to the local media endpoint.
       if (url.origin !== location.origin || !url.pathname.startsWith("/api/media/")) return undefined;
-      return withToken(url, token);
+      return streamUrl(url);
     } catch {
       return undefined;
     }
   }
 
   return {
+    accountId,
+    accounts: async (signal?: AbortSignal) => (await get<{ accounts: MuseAccount[] }>("/api/accounts", signal)).accounts,
+    addAccount: (label: string, cookie: string) => post<AccountResponse>("/api/accounts", { label, cookie }),
+    accountAction: (id: string, action: AccountAction, body: object = {}) =>
+      post<AccountResponse>(`/api/accounts/${encodeURIComponent(id)}/${action}`, body),
     status: (signal?: AbortSignal) => get<Status>("/api/status", signal),
     getSettings: (signal?: AbortSignal) => get<SettingsView>("/api/settings", signal),
     updateSettings: (patch: Record<string, unknown>) => put<SettingsUpdateResponse>("/api/settings", patch),
@@ -96,7 +115,8 @@ export function createApi(token: string) {
     updatePushConfig: (patch: Partial<ProactivePushConfig>) => put<PushConfigResponse>("/api/push/config", patch),
     sendPushMessage: (body: PushSendRequest) => post<PushSendResponse>("/api/push/send", body),
     pollPushNow: () => request<PushPollNowResponse>("/api/push/poll-now", token, { method: "POST" }),
-    updateCookie: (cookie: string) => post<{ ok: boolean; gateway: GatewayStatus }>("/api/cookie", { cookie }),
+    updateCookie: (cookie: string, expected_vm: string) =>
+      post<{ ok: boolean; gateway: GatewayStatus }>("/api/cookie", { cookie, expected_vm }),
     proxy: (signal?: AbortSignal) => get<ProxyConfigView>("/api/proxy", signal),
     updateProxy: (body: ProxyUpdateRequest) => put<{ ok: boolean; proxy: ProxyConfigView }>("/api/proxy", body),
     resetProxy: () => post<{ ok: boolean; proxy: ProxyConfigView }>("/api/proxy/reset", {}),
@@ -119,7 +139,7 @@ export function createApi(token: string) {
       body.set("text", text);
       body.set("session_id", session_id ?? "");
       for (const file of files) body.append("files", file);
-      return request<ChatSendResponse>("/api/chat/send", token, { method: "POST", body });
+      return scoped<ChatSendResponse>("/api/chat/send", { method: "POST", body });
     },
     approvals: async (signal?: AbortSignal) => (await get<{ approvals: ApprovalRequest[] }>("/api/approvals", signal)).approvals,
     decide: (id: string, decision: string) =>
@@ -145,14 +165,14 @@ export function createApi(token: string) {
     uploadFiles: (files: File[]) => {
       const body = new FormData();
       for (const file of files) body.append("files", file);
-      return request<{ files: MuseFileInfo[] }>("/api/info/files/upload", token, { method: "POST", body });
+      return scoped<{ files: MuseFileInfo[] }>("/api/info/files/upload", { method: "POST", body });
     },
     infoSearch: (q: string, sessionId: SessionId = null, limit = 15, signal?: AbortSignal) => {
       const query = new URLSearchParams({ q, limit: String(limit) });
       if (sessionId !== null) query.set("session_id", sessionId);
       return get<{ query: string; session_id: SessionId; hits: MuseSearchHit[] }>(`/api/info/search?${query}`, signal);
     },
-    eventsUrl: () => withToken(new URL("/api/events", location.origin), token),
+    eventsUrl: () => streamUrl(new URL("/api/events", location.origin)),
     mediaUrl,
     downloadMedia: async (path: string, filename: string) => {
       const url = mediaUrl(path);

@@ -5,7 +5,7 @@ import { Button } from "@/components/motion/button/base";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { Badge, Busy, EmptyState, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import { useResource, type Resource } from "@/hooks/use-resource";
-import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
+import { ApiError, errorText, SERVICE_ACCOUNT, type ConsoleApi } from "@/lib/api";
 import type { ApprovalChoice, ApprovalRequest } from "@/lib/contracts";
 import { stampLabel } from "@/lib/presentation";
 
@@ -39,7 +39,8 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
   const [processing, setProcessing] = useState<Record<string, string>>({});
   const [togglingYolo, setTogglingYolo] = useState(false);
   const locked = useRef(new Set<string>());
-  const settings = useResource(api.getSettings);
+  const service = api.accountId === SERVICE_ACCOUNT;
+  const settings = useResource(api.getSettings, service);
   const yoloEnabled = settings.data?.muse.yolo_mode === true;
   const entries = approvals.data ?? [];
   const pending = entries.filter(({ status }) => status === "pending").length;
@@ -98,10 +99,10 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
     <div className="page approvals-page">
       <PageHeading title="人工审批">
         {yoloEnabled && <Badge tone="warning">YOLO 自动审批中</Badge>}
-        <Button variant={yoloEnabled ? "primary" : "outline"} size="sm" className="action-button"
+        {service && <Button variant={yoloEnabled ? "primary" : "outline"} size="sm" className="action-button"
           onClick={() => void toggleYolo()} disabled={!settings.data || togglingYolo} aria-pressed={yoloEnabled}>
           <Zap size={15} aria-hidden="true" />{yoloEnabled ? "关闭 YOLO" : "开启 YOLO"}
-        </Button>
+        </Button>}
         <Button variant="outline" size="sm" className="action-button" onClick={() => void approvals.refresh()} disabled={approvals.loading}>
           <RefreshCw size={15} className={approvals.loading ? "motion-safe:animate-spin" : ""} />刷新
         </Button>

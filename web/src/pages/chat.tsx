@@ -27,6 +27,7 @@ import { dayLabel, fileSize, sessionTitle, stampLabel, timeLabel } from "@/lib/p
 import { cn } from "@/lib/utils";
 
 type Draft = { text: string; files: File[] };
+export type AccountDrafts = Map<string, { selected: string; byChat: Record<string, Draft> }>;
 type Turn = { id: number; draft: Draft; createdAt: string; state: "sending" | "merged" };
 type SendNote = { id: number; message: string; draft?: Draft };
 type TurnResult = { kind: "merged" } | { kind: "reply"; reply: MuseReply } | { kind: "failed"; message: string };
@@ -469,13 +470,22 @@ function Composer({ draft, update, send, replying, disabled, jumpToLatest }: {
   );
 }
 
-export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onSearch }: {
+export function ChatPage({ api, live, active, notify, selectedKey, onSelect, onSearch, drafts }: {
+  drafts: AccountDrafts;
   api: ConsoleApi; live: ReturnType<typeof useLiveActivity>; active: boolean; notify: Notify;
   selectedKey: string; onSelect: (key: string) => void; onSearch: () => void;
 }) {
   const { reconnects, sessionRevision } = live;
   const sessions = useResource(useCallback((signal: AbortSignal) => api.chats(signal), [api, sessionRevision]), active);
-  const [conversations, setConversations] = useState<Record<string, ConversationState>>({});
+  const [conversations, setConversations] = useState<Record<string, ConversationState>>(() =>
+    Object.fromEntries(Object.entries(drafts.get(api.accountId)?.byChat ?? {}).map(([key, draft]) => [key, { ...emptyConversation, draft }])));
+  useLayoutEffect(() => {
+    const byChat: Record<string, Draft> = {};
+    for (const [key, { draft }] of Object.entries(conversations)) {
+      if (draft.text || draft.files.length) byChat[key] = draft;
+    }
+    drafts.set(api.accountId, { selected: selectedKey, byChat });
+  }, [api.accountId, conversations, drafts, selectedKey]);
   const [readError, setReadError] = useState<{ key: string; message: string }>();
   const [reading, setReading] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
