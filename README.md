@@ -335,4 +335,7 @@ MUSE_YOLO_MODE=false                           # 初始账号的 YOLO 默认值
 - [beUI](https://beui.dev/)、[shadcn/ui](https://ui.shadcn.com/)、[Radix Colors](https://www.radix-ui.com/colors) 和 [noVNC](https://novnc.com/)（见 [THIRD_PARTY.md](./web/THIRD_PARTY.md)）
 - 感谢 [Linux DO](https://linux.do) 提供宣传平台。
 
+## 相关交流平台
+- [QQ群](https://qm.qq.com/q/DEZWZwhsZM)
+
 本项目基于 **[MIT License](./LICENSE)** 开源（`Copyright (c) 2026 znc15`）。完整版本历史见 [CHANGELOG.md](./CHANGELOG.md)。
