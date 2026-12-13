@@ -1,5 +1,17 @@
 # MuseConnect 项目接续
 
+## 2026-12-13 v0.9.0 浏览器登录与多账号分配
+
+- 基于 v0.8.0。网页登录、核对身份、确认绑定和进入对话已打通，保留手动导入。「切换」只改变标签页；「账号管理 → 账号分配」设置全局服务账号、六个 IM 渠道和各 API Key 的归属。初始账号 ID 为 `default`，固定选它和跟随服务账号是两个独立选项。保存后立即生效，原账号文件保持原位。
+- Windows 双击 `start-browser.cmd`，在本机回环地址启动；其他桌面环境通过进程环境变量 `MUSE_BROWSER_LOGIN=chrome|edge` 和可选 Selenium 组件启用。Docker 叠加 `docker-compose.browser.yml`，独立登录桌面仅映射本机 7900，按 README 设置管理令牌和独立桌面密码。默认单容器无需该组件。
+- `web/browser_login.py` 管理单窗口、同源校验、一次性票据、5 分钟有效期和关闭清理；`web/login_window.py` 仅打开全新临时浏览器，用户主动核对后将本次登录交给既有网关验证。`web/accounts.py` 确认前使用临时连接，提交时复核 VM 身份；凭证不返回控制台。前端入口 `pages/cookie.tsx` 和 `components/console/browser-login.tsx`。
+- `web/routing.py`、`web/accounts.py` 与 `components/console/account-routing.tsx` 管理分配、校验和持久化。管理员 API 为 `GET/PUT /api/account-routing`，修订号防止旧窗口覆盖。API 密钥按已认证身份分流，改序保留、移除解绑；每个账号独立管理 API 文件和会话。IM 消息、回复、审批和推送按渠道归属投递，远程 ACP 新线程随服务账号，已有线程固定到原账号。独立本机 ACP 沿用本机凭证。
+- 各账号独立保存 YOLO，开启后即使关闭控制台也继续自动审批。登录失效时通知可直达原账号更新登录，分配不自动回退。账号管理可见时依次同步各账号额度，总览只同步当前账号，约 5 分钟一次，保留最近 96 次成功结果。前端主题使用 Radix Colors，拉取后先在 `web/` 运行 `npm ci`。
+- 发布检查时复现 Python 3.11 同时唤醒与停止监听器导致设置保存挂起。`muse/watcher.py` 改用同任务的 `asyncio.timeout`，新增并发回归测试。Windows 插话测试等待时钟实际前进，保留原有严格期限断言。
+- Python 3.11.16 隔离环境全量 pytest 1,118 项通过，Python 3.14.7 相关回归 20 项通过。Ruff、TypeScript 和 Vite 通过。隔离 Mock + Chromium 覆盖模拟登录、切换、保存及取消分配、冲突重载、YOLO 自动批准、额度历史、提醒重登和 320/375px 页面。SDK 替身覆盖重启、失效、同身份续登和账号隔离。Windows 启动器在隔离 Mock 下运行过，独立 Chrome 打开真实 Muse 官网登录页后取消。
+- [v0.9.0 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.9.0) / [与 v0.8.0 对比](https://github.com/znc15/MuseConnect/compare/v0.8.0...v0.9.0)。沿用源码发布；README 已更新实机模拟截图、各启动方式和升级备份说明。升级保留 `.env` 和完整数据目录，Docker 用户重新构建。
+- 待验收：本人完成真实 Muse 登录，核对关闭窗口后的消息、推送、审批和额度；真实 IM 渠道联调。当前环境无 Docker，已校验 Compose 规范并通过本地 WebDriver 远程会话测试，容器桌面联调待有 Docker 的主机。
+
 ## 2026-12-13 · v0.8.0 · YOLO 全自动审批与排障日志
 
 - 基于 v0.7.2（`dc6565d`）。用户明确要求 YOLO 全部放行。服务账号开启后，已有和后续待审批项均自动处理，优先本次允许，提交失败或超时不再推送人工卡片。仅在重新读取列表、核对详情和修订号后重试；拒绝、过期和未确认分别记录。附加账号保持人工审批。

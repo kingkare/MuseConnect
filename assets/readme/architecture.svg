@@ -2,7 +2,7 @@
      width="1200" height="480" viewBox="0 0 1200 480"
      role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">MuseConnect 系统架构与代理边界</title>
-  <desc id="arch-desc">展示四类接入端（QQ、Telegram、beUI 控制台、ACP v1 IDE）、MuseConnect 单容器核心与严格代理防泄漏边界，以及外部上游服务。</desc>
+  <desc id="arch-desc">展示六个 IM 渠道、Web 控制台、兼容 API 和 ACP 如何通过 MuseConnect 访问相应的 Muse 账号与语音服务。</desc>
 
   <defs>
     <marker id="arrow-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -21,7 +21,7 @@
         font-size="20" font-weight="700">1. 客户端入口</text>
   <text x="382" y="46" fill="#81e5b6"
         font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-        font-size="20" font-weight="700">2. MuseConnect 单容器 (Python 3.11 + beUI)</text>
+        font-size="20" font-weight="700">2. MuseConnect 多账号网关</text>
   <text x="908" y="46" fill="#f5c36c"
         font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
         font-size="20" font-weight="700">3. 外部上游服务</text>
@@ -31,18 +31,18 @@
     <rect x="0" y="0" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="34" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">QQ · 官方 QQ Bot</text>
+          font-size="21" font-weight="700">QQ / 官方 QQ Bot</text>
     <text x="20" y="64" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">OneBot · WS / Webhook</text>
+          font-size="18">OneBot / WS / Webhook</text>
 
     <rect x="0" y="98" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="132" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">TG · 飞书 · 钉钉 · DC</text>
+          font-size="21" font-weight="700">Telegram / Discord</text>
     <text x="20" y="162" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">长连接 · 表情审批 · 话题</text>
+          font-size="18">飞书 / 钉钉</text>
 
     <rect x="0" y="196" width="276" height="82" rx="13" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="230" fill="#f3fbf8"
@@ -50,15 +50,15 @@
           font-size="21" font-weight="700">beUI Web 控制台</text>
     <text x="20" y="260" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">热更新设置 · 推送 · 查更新</text>
+          font-size="18">登录、分配账号、查额度</text>
 
     <rect x="0" y="294" width="276" height="82" rx="13" fill="#12332d" stroke="#367a6d" stroke-width="1.5"/>
     <text x="20" y="328" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">ACP v1 IDE</text>
+          font-size="21" font-weight="700">兼容 API / ACP v1</text>
     <text x="20" y="358" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">Zed / Codeg · 本地或桥接</text>
+          font-size="18">LLM 客户端与 IDE</text>
   </g>
 
   <!-- Column 2: Single-container core -->
@@ -69,10 +69,10 @@
     <rect x="20" y="20" width="424" height="88" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
     <text x="38" y="54" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">核心路由 · 动态热配置与 ACP 桥接</text>
+          font-size="21" font-weight="700">按渠道和 API Key 分配账号</text>
     <text x="38" y="86" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">6 平台热启停 · /info 查询 · /api/acp 远端桥接</text>
+          font-size="18">独立会话、文件、额度历史和 YOLO 设置</text>
 
     <!-- Row 2: Multimodal + Watch/Push -->
     <rect x="20" y="126" width="204" height="106" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
@@ -84,30 +84,30 @@
           font-size="18">图片/贴纸/文件收发</text>
     <text x="36" y="216" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">STT · TTS · FFmpeg</text>
+          font-size="18">STT / TTS / FFmpeg</text>
 
     <rect x="240" y="126" width="204" height="106" rx="12" fill="#163e37" stroke="#306b60" stroke-width="1.4"/>
     <text x="256" y="160" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="20" font-weight="700">主动推送 &amp; Watch</text>
+          font-size="20" font-weight="700">消息监听与推送</text>
     <text x="256" y="190" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
           font-size="18">主/子对话去重转发</text>
     <text x="256" y="216" fill="#b4d9ce"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">群/话题订阅 · 审批</text>
+          font-size="18">群订阅与审批通知</text>
 
     <!-- Row 3: Strict Proxy Boundary -->
     <rect x="20" y="250" width="424" height="106" rx="12" fill="#2a2212" stroke="#8f6b28" stroke-width="1.6"/>
     <text x="38" y="284" fill="#f9d999"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="21" font-weight="700">统一 ProxyManager 防泄漏边界</text>
+          font-size="21" font-weight="700">出站代理策略</text>
     <text x="38" y="314" fill="#e8cfa0"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">分服务路由 · trust_env=False · Web 热切换</text>
+          font-size="18">分别为 Muse、IM 和语音服务配置代理</text>
     <text x="38" y="340" fill="#f5c36c"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">开启仅走代理时缺代理即拦截，绝不回退直连</text>
+          font-size="18">开启仅走代理后，拦截缺少代理的请求</text>
   </g>
 
   <!-- Column 3: External upstreams -->
@@ -121,7 +121,7 @@
           font-size="18">Noise-XX over WSS</text>
     <text x="20" y="96" fill="#f5c36c"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">对话 · 任务 · 邮件 · 媒体</text>
+          font-size="18">对话、任务、邮件与媒体</text>
 
     <rect x="0" y="138" width="248" height="104" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="176" fill="#f3fbf8"
@@ -134,10 +134,10 @@
     <rect x="0" y="266" width="248" height="110" rx="14" fill="#12332d" stroke="#2c6358" stroke-width="1.5"/>
     <text x="20" y="304" fill="#f3fbf8"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="22" font-weight="700">Edge TTS</text>
+          font-size="22" font-weight="700">TTS 语音合成</text>
     <text x="20" y="334" fill="#a7cec2"
           font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', sans-serif"
-          font-size="18">内置免费人声合成</text>
+          font-size="18">Edge / Cartesia 等</text>
     <text x="20" y="360" fill="#81e5b6"
           font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
           font-size="18">Ogg / MP3 自动转码</text>

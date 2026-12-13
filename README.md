@@ -1,83 +1,179 @@
 <p align="center">
-  <img src="./assets/readme/hero.svg" width="100%" alt="MuseConnect — 单容器直连 Meta muse.ai，一站接入 6 大 IM 平台、beUI 控制台与 ACP v1 IDE">
+  <img src="./assets/readme/hero.svg" width="100%" alt="MuseConnect：在浏览器登录 Muse，为聊天平台和 API 客户端分配账号">
 </p>
 
 <p align="center">
+  <a href="https://github.com/znc15/MuseConnect/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/Release-v0.9.0-17645b.svg?style=flat-square" alt="Release v0.9.0"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-17645b.svg?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-17645b.svg?style=flat-square" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/Docker-Single%20Container-0f4c45.svg?style=flat-square" alt="Docker Single Container">
+  <img src="https://img.shields.io/badge/Docker-Compose-0f4c45.svg?style=flat-square" alt="Docker Compose">
   <a href="https://beui.dev/"><img src="https://img.shields.io/badge/WebUI-beUI-14534b.svg?style=flat-square" alt="WebUI: beUI"></a>
-  <img src="https://img.shields.io/badge/IM-6%20Platforms%20%7C%202API%20%7C%20ACP%20v1-244a42.svg?style=flat-square" alt="6 IM Platforms, 2API and ACP v1">
 </p>
 
 <p align="center">
-  <a href="#界面一览">界面一览</a> ·
-  <a href="#核心能力">核心能力</a> ·
-  <a href="#快速启动">快速启动</a> ·
-  <a href="#进阶接入与命令">进阶接入</a> ·
-  <a href="#致谢与开源协议">协议</a>
+  <a href="#快速启动">快速启动</a> &emsp;
+  <a href="#浏览器登录">浏览器登录</a> &emsp;
+  <a href="#同时使用多个-muse-账号">多账号分配</a> &emsp;
+  <a href="./docs/API.md">API 文档</a> &emsp;
+  <a href="#升级已有实例">升级指南</a> &emsp;
+  <a href="#进阶接入与命令">接入与命令</a>
 </p>
 
-**MuseConnect** 是面向个人自托管的单容器网关：复用 `muse-cli` 加密 **Noise-XX WebSocket** 直连 Meta [`muse.ai`](https://muse.ai/)（无需无头浏览器），一站接入 **QQ（OneBot v11）**、**官方 QQ Bot**、**Telegram**、**飞书 / Lark**、**钉钉**、**Discord**、**OpenAI / Anthropic 兼容 API（2API）**、内置 **[beUI](https://beui.dev/) 热更新控制台**与 **ACP v1 IDE**，支持自定义多提供方 TTS、处理中插话、YOLO 自动审批、主动消息转发与严格仅走代理防泄漏。
+**MuseConnect** 是个人自托管的 [Muse](https://muse.ai/) 网关。你可以在浏览器里登录多个账号，分别管理工作和个人对话，再从 QQ、Telegram、飞书、钉钉、Discord、API 客户端或 IDE 继续聊天。
 
----
+**v0.9.0 支持按渠道和 API Key 分配账号。** 例如，把 Telegram 和 API Key 1 分给「工作」，其余入口跟随「个人」。在控制台右上角切换账号查看对话、审批和额度时，已保存的分配保持不变。
 
 ## 界面一览
 
-<p align="center">
-  <img src="./assets/readme/console-overview.png" width="100%" alt="MuseConnect beUI 控制台总览：Muse 上游网关、6 大 IM 接入渠道、语音多模态及代理状态">
-</p>
+![账号管理：当前标签页使用工作账号，默认服务账号为个人。可按账号查看周额度历史和控制 YOLO。](./assets/readme/console-accounts.png)
 
-| 热更新系统设置（`/settings`） | 关于与检查更新（`/about`） |
+以上为 v0.9.0 控制台的模拟账号与额度。[查看手机端分配界面](./assets/readme/console-mobile.png)
+
+<details>
+<summary><b>查看登录确认和账号分配界面</b></summary>
+
+| 核对 Muse 身份后绑定 | 为 IM 渠道和 API Key 指定账号 |
 | :---: | :---: |
-| <img src="./assets/readme/console-settings.png" width="100%" alt="系统设置页：可视化管理 6 大 IM 平台、语音与 ACP 参数，保存即热生效"> | <img src="./assets/readme/console-about.png" width="100%" alt="关于与更新页：运行环境、GitHub Release 一键检查更新与开源致谢"> |
+| [![核对登录身份](./assets/readme/console-login.png)](./assets/readme/console-login.png) | [![选择默认服务账号、渠道和密钥](./assets/readme/console-assign.png)](./assets/readme/console-assign.png) |
 
-| 主动推送与主动下发（`/push`） | ACP v1 IDE 接入与桥接（`/acp`） |
-| :---: | :---: |
-| <img src="./assets/readme/console-push.png" width="100%" alt="主动推送页面：6 平台开关、转发范围策略、群聊与话题订阅及主动下发"> | <img src="./assets/readme/console-acp.png" width="100%" alt="ACP 接入页面：一键生成 Zed 与 Codeg 本机或远程 Docker 桥接配置"> |
-
----
-
-## 核心能力
-
-| 模块 | 机制与亮点 |
-| :--- | :--- |
-| **免浏览器直连** | `hatch_sess` Cookie + Noise-XX WSS（支持多片 Noise 分帧与原生图文/大文件分片上传），单容器仅含 Python 3.11 + FFmpeg；控制台在线校验热更新 Cookie，失效自动告警。 |
-| **多账号与额度** | 按标签页切换 Muse 账号，分别管理会话、附件和审批；预览本周剩余比例、重置时间和额外词元。 |
-| **6 大 IM 平台** | **QQ OneBot v11**（NapCat/Lagrange，图文文件/纯文本排版）、**官方 QQ Bot**（OpenAPI v2 WS + Ed25519 Webhook）、**Telegram**（`/sync` 菜单、HTML 安全降级、表情审批、论坛话题）、**飞书 / Lark**（长连接 + AES Webhook）、**钉钉**（Stream 长连接、双向图文文件、@引用、占位撤回、多条回复拆分）、**Discord**（Gateway v10 + SOCKS5/HTTP 代理）。 |
-| **OpenAI / Anthropic 2API** | 提供 `/v1/chat/completions`、`/v1/messages`、`/v1/responses`、`/v1/files`、`/v1/conversations`，可直接接入 **Claude Code**、Codex CLI、Cherry Studio；支持旁支对话隔离（`muse-side` / `muse-main` / `muse-ephemeral`）、`conversation_id` 持久化复用、大文本文件上传引用、工具调用 Schema 校验、限速与退避重试（详见 [docs/API.md](./docs/API.md)）。 |
-| **多模态与自定义 TTS** | 支持全端双向图片/文件上传与云端工作区直传；OpenAI 兼容 STT；可扩展多提供方 TTS（免费 `edge`、**Cartesia Sonic**、**OpenAI 兼容**、**ElevenLabs**、**通用自定义 HTTP 模板**），控制台支持在线试听测试。 |
-| **插话、YOLO 审批与主动推送** | 回复期间可直接发送下一句（`MUSE_INTERJECT_ENABLED`，IM 与 Web 对话台均支持）；可选 **YOLO 模式**（`MUSE_YOLO_MODE` / `/yolo on`）自动批准 Muse 文件上传与操作审批；自动监听主对话与子对话转发延迟回复，支持 `/push here` 订阅与 `/info` 多维查询。 |
-| **热更新控制台、ACP 与代理** | 控制台「系统设置」（`/settings`）持久化到 SQLite，支持 6 平台、语音、2API、Muse 与 ACP 全量免重启热更新；完整对齐 `museai-acp`（10 个本地沙箱工具、MCP 桥接、远程 Docker 桥接）；统一 `ProxyManager` 强制 `trust_env=False`，`PROXY_ONLY` 缺代理即拦截绝不直连。 |
-
-<p align="center">
-  <img src="./assets/readme/architecture.svg" width="100%" alt="MuseConnect 系统架构图：6 大 IM 与 ACP 入口、单容器动态热配置路由与 ProxyManager 边界、外部上游服务">
-</p>
-
----
+</details>
 
 ## 快速启动
 
-### Docker 单容器（推荐）
+[下载 v0.9.0 源码 ZIP](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.0.zip) 并解压，或用 Git 获取本版源码：
 
 ```bash
-git clone https://github.com/znc15/MuseConnect.git && cd MuseConnect
-cp .env.example .env                     # 修改 ADMIN_TOKEN；体验可先设 MUSE_CONNECT_MOCK=true
-mkdir -p data && docker compose up -d --build
+git clone --branch v0.9.0 https://github.com/znc15/MuseConnect.git
+cd MuseConnect
 ```
 
-> Linux 若遇卷权限问题，先执行 `sudo install -d -o 10001 -g 10001 -m 0700 data`。
+| 使用环境 | 启动方式 | 登录入口 |
+| :--- | :--- | :--- |
+| Windows 本机 | 双击 [start-browser.cmd](./start-browser.cmd) | [Chrome 或 Edge 登录](#浏览器登录) |
+| Docker 单容器 | [启动默认服务](#docker-单容器) | 手动导入 |
+| Docker 服务器，需要网页登录 | [启用私有登录桌面](#docker-登录桌面) | 独立 Chromium 窗口 |
+| macOS 或 Linux 图形桌面 | [运行桌面命令](#其他桌面系统) | Chrome 或 Edge 登录 |
 
-打开 [本地控制台](http://127.0.0.1:8080)，进入 **账号管理**（`/cookie`），在「服务账号」上点「登录 Muse」。粘贴 `muse.ai` 的 `hatch_sess`，点「验证并保存」。在 **系统设置**（`/settings`）中启用并配置 IM 平台，保存后立即生效。
+### Windows 本机
 
-### 同时使用多个 Muse 账号
+安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)、[Node.js](https://nodejs.org/)（建议 22.12 或更高版本）和 Chrome 或 Edge。双击项目根目录的 `start-browser.cmd`，保持终端运行，打开 [账号管理](http://127.0.0.1:8080/cookie)。
 
-1. 在「账号管理」点「添加账号」，填写可选备注，粘贴另一个账号的 Cookie 并验证。点账号旁的「…」可修改备注、重新验证或更新同一身份的登录。
-2. 点右上角账号名切换。选择仅对当前标签页生效，刷新页面后仍保留。可以在两个标签页分别使用工作和个人账号。切换前会验证目标账号，切回时恢复该页内未发送的草稿和附件。IM、主动推送、ACP 和 `/v1` 继续使用服务账号。
-3. 在「总览」或「账号管理」查看本周额度。页面可见时，当前账号的额度约每 5 分钟自动更新；可单独刷新或点「刷新全部额度」。刷新失败时保留上次成功读数并显示时间。Mock 模式使用模拟额度和临时账号。
-4. 移除附加账号前，先在使用它的标签页切换账号或关闭页面，再点「… → 移除账号」。移除会清除已保存的登录，保留 Muse 云端对话和本机历史文件。
+脚本首次启动会安装前端依赖并构建控制台。默认只监听本机，优先使用 Chrome。若当前目录已在运行 MuseConnect，请先正常停止旧进程。
 
-所有账号由同一控制台管理员管理。请保护 `ADMIN_TOKEN` 和数据目录。服务账号沿用原有 Cookie 配置；附加账号的 Cookie 加密保存在 `muse_connect.db` 中。迁移时一并备份数据目录中的 `muse-cli/profiles.key` 和 `profiles/`。
+### Docker 单容器
+
+首次部署时，在项目根目录复制配置模板：
+
+```bash
+cp .env.example .env
+```
+
+将 `.env` 中的 `ADMIN_TOKEN` 示例值替换为强随机令牌，再启动服务。仅体验界面时可先设置 `MUSE_CONNECT_MOCK=true`。
+
+```bash
+mkdir -p data
+docker compose up -d --build
+```
+
+打开 [账号管理](http://127.0.0.1:8080/cookie)，输入管理员令牌，点 **登录 Muse → 手动导入**，按页面指引粘贴 `muse.ai` 的 `hatch_sess`，点 **验证并保存**。需要网页登录时，改用下方的 Docker 登录桌面。
+
+> Linux 上若数据卷无法写入，请为容器用户准备可写目录：`sudo install -d -o 10001 -g 10001 -m 0700 data`。
+
+### 浏览器登录
+
+1. 在 **账号管理** 点「登录 Muse」或「添加账号」。要续登已有账号，选该账号的「更新登录」。
+2. 选择 **浏览器登录 → 打开登录窗口**。Docker 用户再点「打开登录桌面」并输入桌面密码。
+3. 在临时窗口的 `https://muse.ai/` 完成登录和验证，保持窗口打开。回到控制台点 **我已登录，核对账号**。
+4. 对照账号名和 ID，点 **确认绑定** 或 **确认更新**。选择账号，点「进入对话」即可发送消息。
+
+请在 5 分钟内完成登录、核对和确认。取消、超时或身份不符时，保留原登录。临时窗口与日常浏览器配置隔离，核对后自动关闭。之后 MuseConnect 通过 `muse-cli` 的 Noise-XX 加密 WebSocket 与 Muse 通信。
+
+<details>
+<summary>登录窗口没有打开怎么办？</summary>
+
+- 桌面版请在运行 MuseConnect 的电脑上，从 `http://127.0.0.1:8080/cookie` 或 `localhost` 访问。
+- 首次使用时，Selenium Manager 会根据浏览器版本获取驱动。若配置了 Muse 代理，请将对应的 ChromeDriver 或 Edge WebDriver 加入 `PATH`。
+- 代理需要密码，或上游限制浏览器登录时，可在同一对话框切换到「手动导入」。
+
+</details>
+
+### Docker 登录桌面
+
+按 [Docker 单容器](#docker-单容器) 准备 `.env` 和数据目录。另设独立的登录桌面密码，使用以下命令启动两个服务。示例在 Bash 中运行，密码从终端输入：
+
+```bash
+read -rsp "登录桌面密码: " MUSE_BROWSER_PASSWORD && echo
+export MUSE_BROWSER_PASSWORD
+docker compose -f docker-compose.yml -f docker-compose.browser.yml up -d --build
+```
+
+登录桌面只映射到主机的 `127.0.0.1:7900`，WebDriver 留在容器网络内。远程部署时，在自己的电脑上运行以下命令，将 `user@host` 换成服务器的 SSH 地址：
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 -L 7900:127.0.0.1:7900 user@host
+```
+
+保持 SSH 连接，打开 [本机账号管理](http://127.0.0.1:8080/cookie)，按 [浏览器登录](#浏览器登录) 完成绑定。请保持登录桌面私有，并限制服务器 8080 端口的访问来源。
+
+### 其他桌面系统
+
+在有图形桌面的 macOS 或 Linux 上安装 uv、Node.js 和浏览器，在项目根目录执行以下命令。使用 Edge 时将 `chrome` 换成 `edge`。
+
+```bash
+(cd web && npm ci && npm run build)
+MUSE_BROWSER_LOGIN=chrome uv run --locked --with selenium==4.55.0 muse-connect run --host 127.0.0.1
+```
+
+## 同时使用多个 Muse 账号
+
+先在「账号管理」添加第二个账号。建议给账号设置易区分的备注，例如「个人」和「工作」。
+
+| 想做什么 | 操作 | 影响范围 |
+| :--- | :--- | :--- |
+| 临时切到其他账号聊天 | 右上角选账号，或点账号卡片的「切换」 | 当前标签页。刷新保留选择，切回时恢复页内草稿和附件 |
+| 改变默认服务账号 | **账号管理 → 账号分配 → 服务账号** | 跟随服务账号的渠道、API Key 和新建的远程 ACP 线程 |
+| 固定某个聊天平台 | 在「IM 渠道」为对应平台选账号 | 该渠道的消息、审批通知和主动推送 |
+| 给不同客户端分配账号 | 在「API 密钥」为每个 Key 选账号 | 该密钥的对话、会话与文件。密钥按配置顺序编号，调换顺序保留原绑定 |
+
+点 **保存分配** 后，新请求立即使用新配置。想恢复默认分配时，选择「跟随服务账号」。已有远程 ACP 线程继续使用创建时的账号，本机独立 ACP 命令沿用本机登录。详见 [API 账号分配](./docs/API.md#按密钥选择账号)。
+
+### 查看登录状态与额度
+
+- **在线** 表示网关已连接并通过认证；**已保存** 表示本机保留登录，当前尚无连接状态。登录失效时，点通知或账号卡片上的「重新登录」，核对原身份后即可更新。失效期间请求不会自动转给其他账号。
+- **额度历史** 保留最近 96 次成功同步的读数，显示剩余比例、用量和额外词元。时间使用浏览器本地时区。读取失败时仍可查看上次读数。
+- 页面可见时，「总览」约每 5 分钟刷新当前账号，「账号管理」依次刷新各个已登录账号。也可以点「刷新全部额度」。关闭页面后暂停额度采样，后台消息和已启用的 YOLO 继续运行。
+
+**移除账号**：先解除分配并结束对应的远程 ACP 线程。在使用该账号的标签页切换账号或关闭页面，再从账号卡片的「…」选择「移除账号」。本机登录会被清除，Muse 云端对话和本机历史文件保留。
+
+## 升级已有实例
+
+1. 等待正在执行的长任务结束，正常停止旧实例。**备份 `.env` 和完整的 `data/` 目录**。如果使用自定义数据目录，备份 `MUSE_CONNECT_DATA_DIR` 指向的位置，包含数据库、`muse-cli/`（含 `profiles.key`）和 `profiles/`。
+2. 下载并解压 [v0.9.0 源码](https://github.com/znc15/MuseConnect/releases/tag/v0.9.0)，沿用原配置和数据目录。Git 用户可在工作区无未提交改动时执行 `git fetch origin --tags`，再执行 `git switch --detach v0.9.0`。
+3. Windows 双击 `start-browser.cmd`；Docker 运行 `docker compose up -d --build`；已启用登录桌面的用户沿用[双服务启动命令](#docker-登录桌面)。本地源码运行时先在 `web/` 执行 `npm ci && npm run build`。
+4. 打开 [健康检查](http://127.0.0.1:8080/healthz)，确认 `version` 为 `0.9.0`。刷新控制台，核对「账号管理」中的服务账号、渠道分配和 YOLO 状态。
+
+从 v0.8.0 升级后，原服务账号仍是默认服务账号，保留原有 YOLO 设置。附加账号可分别开启 YOLO。需要回退时，停止新实例，恢复旧版源码和升级前的整套备份。
+
+## 核心能力
+
+| 模块 | 能力 |
+| :--- | :--- |
+| **IM 渠道** | QQ OneBot v11、官方 QQ Bot、Telegram、飞书 / Lark、钉钉、Discord。支持渠道白名单、会话绑定与主动推送。[接入与命令](#进阶接入与命令) |
+| **兼容 API** | 支持 OpenAI Chat Completions、Responses、Anthropic Messages、文件和会话接口，可接入 Claude Code、Codex CLI 和 Cherry Studio。[接口示例](./docs/API.md) |
+| **多媒体** | 收发图片和文件，支持 OpenAI 兼容 STT、Edge、Cartesia、OpenAI 兼容 TTS、ElevenLabs 和自定义 HTTP 模板，可在控制台试听。 |
+| **对话审批** | 对话中途插话、引用消息、搜索历史、按账号自动审批及导出脱敏日志。 |
+| **服务管理** | 在 beUI 控制台热更新配置，管理代理、主动推送及 ACP v1 IDE 桥接。开启 `PROXY_ONLY` 后，缺少所需代理的请求会被拦截。 |
+
+<details>
+<summary><b>查看系统架构与其他控制台页面</b></summary>
+
+![MuseConnect 架构：按渠道和密钥分配账号，独立管理审批和会话，通过代理策略访问 Muse 与语音服务。](./assets/readme/architecture.svg)
+
+[总览](./assets/readme/console-overview.png) / [系统设置](./assets/readme/console-settings.png) / [主动推送](./assets/readme/console-push.png) / [ACP 接入](./assets/readme/console-acp.png) / [关于与更新](./assets/readme/console-about.png)
+
+</details>
+
+## 控制台使用指南
 
 ### 管理对话和消息
 
@@ -93,7 +189,7 @@ mkdir -p data && docker compose up -d --build
 
 ### YOLO 自动审批
 
-切到服务账号，在 **审批管理** 点「开启 YOLO」，或由 IM 管理员发送 `/yolo on`。开启后，现有和后续待审批请求都会自动选择允许，优先「允许一次」。点「关闭 YOLO」或发送 `/yolo off` 恢复人工处理。附加账号仍由各自的审批页处理。
+在 **账号管理** 找到目标账号，点「开启 YOLO」，也可在 **审批管理** 切换当前账号的模式。IM 管理员发送 `/yolo on`、`/yolo off` 或 `/yolo status` 管理本渠道对应的账号。每个账号单独保存开关。开启后，已有和后续待审批请求都会自动选择允许，优先「允许一次」，关闭控制台后仍继续处理。关闭 YOLO 恢复人工处理。
 
 看到「Muse 读取审批超时」时，MuseConnect 正在向 Muse 获取待审批列表。即使启用 YOLO，也要先取得请求 ID 和可用选项。列表读取超过 5 秒后会在后台重试，恢复后继续放行，无需手动批准。提交结果未确认时，系统会重新检查请求是否仍在等待，再决定是否重试。已拒绝或已过期的请求按 Muse 返回的状态记录。
 
@@ -112,8 +208,9 @@ mkdir -p data && docker compose up -d --build
 ### 本地开发
 
 ```bash
-uv sync && uv run muse-connect run --mock --host 127.0.0.1 --port 8080
-# 前端热重载（可选）：cd web && npm ci && npm run dev
+(cd web && npm ci && npm run build)
+uv run --locked muse-connect run --mock --host 127.0.0.1 --port 8080
+# 可选：在另一个终端执行 cd web && npm run dev
 ```
 
 ---
@@ -128,7 +225,7 @@ uv sync && uv run muse-connect run --mock --host 127.0.0.1 --port 8080
 - **Telegram**：填入 `TELEGRAM_BOT_TOKEN`（长轮询），自动同步分作用域命令菜单，支持表情审批与论坛话题隔离。
 - **飞书 / Lark**：填入 `FEISHU_APP_ID` 与 `FEISHU_APP_SECRET`，默认 `long_connection` 免公网域名直连；也支持 `webhook`（`/webhooks/feishu`，支持 AES-256-CBC 解密）与 `FEISHU_DOMAIN=lark`。
 - **钉钉**：填入 `DINGTALK_CLIENT_ID` 与 `DINGTALK_CLIENT_SECRET`（及可选 `DINGTALK_ROBOT_CODE`），使用官方 Stream 长连接免公网域名；支持双向图片/文件、@引用、多条回复拆分与思考占位撤回（后台需开通 `qyapi_robot_sendmsg` 与 `qyapi_base`，钉盘回调需 `Storage.DownloadInfo.Read`）。
-- **Discord**：填入 `DISCORD_BOT_TOKEN`，支持 DM/频道 `@`、附件与代理（开启 SOCKS5/HTTP 代理即可稳定直连）。
+- **Discord**：填入 `DISCORD_BOT_TOKEN`，支持 DM/频道 `@`、附件与代理（支持 SOCKS5 或 HTTP 代理）。
 
 </details>
 
@@ -154,7 +251,7 @@ claude
 <details>
 <summary><b>主动推送与主动发送（/push）</b></summary>
 
-在任意已接入 IM 的私聊、群聊或 Telegram/飞书话题发送 **`/push here`** 即可一键订阅 Muse 主动消息；也可在控制台 **主动推送（`/push`）** 页面开关 6 平台渠道、切换 `all_unhandled` / `proactive_only` 或直接主动下发通知。默认涵盖全部 6 大平台，仅向已启用且在线的频道发送。
+在任意已接入 IM 的私聊、群聊或 Telegram/飞书话题发送 **`/push here`** 即可一键订阅 Muse 主动消息；也可在控制台 **主动推送（`/push`）** 页面开关 6 平台渠道、切换 `all_unhandled` / `proactive_only` 或直接主动下发通知。仅向已启用且在线的渠道发送。
 
 **Telegram 链接卡片**：Muse 的外部链接卡片会显示为可点击的网址。卡片晚于正文到达时，能关联到本轮的链接会补发到原聊天或话题，无需订阅 `/push here`。
 
@@ -199,7 +296,7 @@ STT_API_KEY=你的STT密钥
 TTS_PROVIDER=edge                              # 可选：edge | cartesia | openai | elevenlabs | custom
 TTS_DEFAULT_MODE=auto
 MUSE_INTERJECT_ENABLED=true                    # 回复期间直接发送下一句（插话）
-MUSE_YOLO_MODE=false                           # true 自动批准服务账号的全部 Muse 审批请求
+MUSE_YOLO_MODE=false                           # 初始账号的 YOLO 默认值
 ```
 
 </details>
@@ -209,11 +306,11 @@ MUSE_YOLO_MODE=false                           # true 自动批准服务账号�
 
 | 分类 | 命令 | 说明 |
 | :--- | :--- | :--- |
-| **会话** | `/help` · `/new [标题]` · `/voice [auto\|on\|off]` · `/pick <序号>` | 帮助、新建独立侧边对话、切换语音模式、选择 Muse 快捷选项 |
-| **切换（管理员私聊）** | `/main` · `/chats` · `/thread <序号或ID>` | 主对话与历史侧边对话切换（Telegram 带快捷按钮） |
+| **会话** | `/help`、`/new [标题]`、`/voice [auto\|on\|off]`、`/pick <序号>` | 帮助、新建独立侧边对话、切换语音模式、选择 Muse 快捷选项 |
+| **切换（管理员私聊）** | `/main`、`/chats`、`/thread <序号或ID>` | 主对话与历史侧边对话切换（Telegram 带快捷按钮） |
 | **信息查询** | `/info [session\|files\|muse\|tasks\|goals\|mail\|connectors\|activity\|search 词]` | 会话/文件（通用）与账号/任务/目标/邮件/动态（管理员私聊） |
 | **主动推送（管理员）** | `/push [status\|on\|off\|here\|unbind\|mode all\|proactive\|test]` | 查看/启停转发、订阅当前聊天或话题、发送测试推送 |
-| **运维与审批（管理员）** | `/status` · `/proxy [only on\|off]` · `/sync` · `/approve <ID> <yes\|no>` · `/yolo [on\|off\|status]` | 运行状态、远程代理切换、同步 Telegram 菜单、人工审批与 YOLO 自动审批开关 |
+| **运维与审批（管理员）** | `/status`、`/proxy [only on\|off]`、`/sync`、`/approve <ID> <yes\|no>`、`/yolo [on\|off\|status]` | 运行状态、远程代理切换、同步 Telegram 菜单、人工审批与 YOLO 自动审批开关 |
 
 </details>
 
@@ -226,7 +323,9 @@ MUSE_YOLO_MODE=false                           # true 自动批准服务账号�
 
 ## 致谢与开源协议
 
-- [nikships/muse-cli](https://github.com/nikships/muse-cli)（Noise-XX 协议层） · [ana52070/museai-acp](https://github.com/ana52070/museai-acp)（ACP 架构参考） · [beUI](https://beui.dev/) & [shadcn/ui](https://ui.shadcn.com/)（见 [THIRD_PARTY.md](./web/THIRD_PARTY.md)）
-- [LinuxDO](https://linux.do) 感谢Linuxdo提供宣传平台
+- [nikships/muse-cli](https://github.com/nikships/muse-cli)（Noise-XX 协议层）
+- [ana52070/museai-acp](https://github.com/ana52070/museai-acp)（ACP 架构参考）
+- [beUI](https://beui.dev/)、[shadcn/ui](https://ui.shadcn.com/) 和 [Radix Colors](https://www.radix-ui.com/colors)（见 [THIRD_PARTY.md](./web/THIRD_PARTY.md)）
+- 感谢 [Linux DO](https://linux.do) 提供宣传平台。
 
 本项目基于 **[MIT License](./LICENSE)** 开源（`Copyright (c) 2026 znc15`）。完整版本历史见 [CHANGELOG.md](./CHANGELOG.md)。

@@ -1,10 +1,29 @@
 # 将 MuseConnect 接入 LLM 客户端
 
-先在控制台「账号管理」中登录**服务账号**。`/v1` 始终使用该账号，控制台右上角的账号切换仅对当前标签页生效。
+先在控制台「账号管理」中登录 Muse。默认情况下，`/v1` 使用服务账号。控制台右上角的切换仅对当前标签页生效。
 
 为客户端设置一条 `API_KEYS` 密钥。可以用逗号、空格或换行分隔多条密钥；`ADMIN_TOKEN` 也可调用 `/v1`。两者都未配置时，只允许本机回环地址访问。远程访问时使用 HTTPS。
 
 下文以 `http://127.0.0.1:8080` 为例，`MUSE_API_KEY` 为你在客户端终端设置的密钥环境变量。
+
+## 按密钥选择账号
+
+在「账号管理 → 账号分配」中为 API Key 选择账号。编号对应 `API_KEYS` 的配置位置，重复密钥按第一次出现的位置显示。保存后密钥与账号绑定，重新排序保留绑定。移除密钥会解除分配。使用 `ADMIN_TOKEN` 的请求、未指定账号的密钥以及无密钥的本机访问均跟随服务账号。
+
+授权后的聊天、会话和文件请求按密钥分流，客户端传入的 `X-Muse-Account` 不参与选择。改绑后原账号的会话和文件仍在原账号下；如需继续使用，可将原密钥分配回原账号。登录失效时，从控制台为对应账号更新登录。
+
+管理员可用 `GET /api/account-routing` 读取当前分配，再向 `PUT /api/account-routing` 提交变更。保留读取结果的 `revision`，密钥使用返回的临时 `keys[].id`，目标账号 ID 来自 `GET /api/accounts`。例：
+
+```json
+{
+  "revision": "<revision>",
+  "service": "<账号 ID>",
+  "channels": { "telegram": "default" },
+  "keys": { "<keys[].id>": null }
+}
+```
+
+`default` 指初始账号，`null` 解除该渠道或密钥的独立分配，省略的字段保留原值。若分配或密钥已变化，服务返回 409，重新读取后再提交。密钥条目只返回配置位置、临时 ID 和绑定的账号 ID。
 
 ## Claude Code
 
@@ -255,7 +274,9 @@ HTTP 429 带以秒计的 `Retry-After`。服务只对发送前的瞬时故障（
 
 模型列表和详情为 `GET /v1/models`、`GET /v1/models/{id}`；Anthropic 估算输入 Token 数使用 `POST /v1/messages/count_tokens`。
 
-管理员用 `ADMIN_TOKEN` 访问 `GET /api/compat/status`，查看会话、文件总数和字节数、限频/并发拒绝次数 `rate_limited_total`、发送前重试次数 `retried_total`。删除映射用 `DELETE /api/compat/sessions/{conversation_key}`，取值来自状态列表。`POST /api/compat/cleanup` 返回 `{"ok":true,"removed":2,"files_removed":1}`；默认回收空闲映射、十分钟以上的遗留临时旁支、过期文件和孤立文件。传入 `{"all":true}` 还会清理未占用的持久映射，保留 Muse 主对话和显式指定的旁支。
+管理员用 `ADMIN_TOKEN` 访问 `GET /api/compat/status`，查看会话、文件总数和字节数、全局限频/并发拒绝次数 `rate_limited_total`、发送前重试次数 `retried_total`。删除映射用 `DELETE /api/compat/sessions/{conversation_key}`，取值来自状态列表。`POST /api/compat/cleanup` 返回 `{"ok":true,"removed":2,"files_removed":1}`；默认回收空闲映射、十分钟以上的遗留临时旁支、过期文件和孤立文件。传入 `{"all":true}` 还会清理未占用的持久映射，保留 Muse 主对话和显式指定的旁支。
+
+控制台的「API 接入」按当前标签页选中的账号查看和清理会话。脚本调用上述 `/api/compat/*` 管理接口时，用 `X-Muse-Account: <账号 ID>` 指定账号，省略时管理初始账号。
 
 编辑 [`.env.example`](../.env.example) 中列出的环境变量，或在 `/api/settings` 的 `api` 区段热更新。原有 `enabled`、`keys`、`default_mode`、`tools_enabled`、`max_prompt_chars` 和 `side_idle_hours` 同样支持热更新。提示词超长时优先保留最新用户消息；最新消息单独超限时需拆分。
 
