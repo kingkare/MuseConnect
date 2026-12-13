@@ -1,5 +1,13 @@
 # MuseConnect 项目接续
 
+## 2026-12-13 · v0.8.0 · YOLO 全自动审批与排障日志
+
+- 基于 v0.7.2（`dc6565d`）。用户明确要求 YOLO 全部放行。服务账号开启后，已有和后续待审批项均自动处理，优先本次允许，提交失败或超时不再推送人工卡片。仅在重新读取列表、核对详情和修订号后重试；拒绝、过期和未确认分别记录。附加账号保持人工审批。
+- 原「Muse 读取审批超时」来自 `egress.approvals` 的 5 秒读取，发生在取得审批 ID 之前。`muse/approvals.py`、`muse/watcher.py` 与 `core/router.py` 分账号合并并发读取、单独退避并记录恢复，状态页使用监听快照；YOLO 的「审批管理」页只看自动处理事件。真实现场的超时诱因仍需对应时段的日志。
+- 「实时日志」按账号筛选、暂停和导出最近 1,000 条中的全部匹配事件。`GET /api/activities/export` 为全量窗口，`POST` 指定事件 ID；管理员鉴权、账号隔离，已滚动的选择返回 409。`web/diagnostics.py` 生成白名单 JSON，移除自由文本和凭证，使用文件内会话及审批代号。已保存的附加账号支持离线读取历史。
+- [v0.8.0 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.8.0) · [对比 v0.7.2](https://github.com/znc15/MuseConnect/compare/v0.7.2...v0.8.0)。沿用源码发布，Docker Compose 更新后需重新构建。仓库未配置 GitHub Actions。
+- 发布版本全量测试 1,101 项通过，Ruff、TypeScript 和 Vite 构建通过。隔离 Mock + Chromium 验证连续超时 3 次后自动批准、页面零次请求人工审批列表、开关切换、暂停恢复、桌面与 320/375px 界面、实际下载 121 条和筛选导出。SDK 模拟接口覆盖 401/404/503、提交超时、拒绝与过期。真实 Muse、IM 账号联调待现场验证。
+
 ## 2026-12-12 · Telegram 链接卡片丢失（GitHub #4）
 
 - [Issue #4](https://github.com/znc15/MuseConnect/issues/4) 上报于 v0.6.1，本地 v0.7.0 也复现了只收到正文、纯卡片超时。原逻辑清空了所有 `delta.presentation` 的文本。
