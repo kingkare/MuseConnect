@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/znc15/MuseConnect/releases/tag/v0.9.0"><img src="https://img.shields.io/badge/Release-v0.9.0-17645b.svg?style=flat-square" alt="Release v0.9.0"></a>
+  <a href="https://github.com/znc15/MuseConnect/releases/tag/v0.9.1"><img src="https://img.shields.io/badge/Release-v0.9.1-17645b.svg?style=flat-square" alt="Release v0.9.1"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-17645b.svg?style=flat-square" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/Python-3.11%2B-17645b.svg?style=flat-square" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Docker-Compose-0f4c45.svg?style=flat-square" alt="Docker Compose">
@@ -21,13 +21,13 @@
 
 **MuseConnect** 是个人自托管的 [Muse](https://muse.ai/) 网关。你可以在浏览器里登录多个账号，分别管理工作和个人对话，再从 QQ、Telegram、飞书、钉钉、Discord、API 客户端或 IDE 继续聊天。
 
-**v0.9.0 支持按渠道和 API Key 分配账号。** 例如，把 Telegram 和 API Key 1 分给「工作」，其余入口跟随「个人」。在控制台右上角切换账号查看对话、审批和额度时，已保存的分配保持不变。
+**v0.9.1 默认开启网页登录。** 在「账号管理」点「登录 Muse」，完成官网验证后，控制台会自动显示账号和 ID。确认绑定后即可查看额度、开始对话，或[为聊天平台和 API Key 分配账号](#同时使用多个-muse-账号)。
 
 ## 界面一览
 
 ![账号管理：当前标签页使用工作账号，默认服务账号为个人。可按账号查看周额度历史和控制 YOLO。](./assets/readme/console-accounts.png)
 
-以上为 v0.9.0 控制台的模拟账号与额度。[查看手机端分配界面](./assets/readme/console-mobile.png)
+界面示例使用模拟账号与额度。[查看手机端分配界面](./assets/readme/console-mobile.png)
 
 <details>
 <summary><b>查看登录确认和账号分配界面</b></summary>
@@ -40,27 +40,38 @@
 
 ## 快速启动
 
-[下载 v0.9.0 源码 ZIP](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.0.zip) 并解压，或用 Git 获取本版源码：
+首次安装请[下载 v0.9.1 源码 ZIP](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.1.zip) 并解压，或用 Git 获取对应版本：
 
 ```bash
-git clone --branch v0.9.0 https://github.com/znc15/MuseConnect.git
+git clone --branch v0.9.1 https://github.com/znc15/MuseConnect.git
 cd MuseConnect
 ```
 
-| 使用环境 | 启动方式 | 登录入口 |
-| :--- | :--- | :--- |
-| Windows 本机 | 双击 [start-browser.cmd](./start-browser.cmd) | [Chrome 或 Edge 登录](#浏览器登录) |
-| Docker 单容器 | [启动默认服务](#docker-单容器) | 手动导入 |
-| Docker 服务器，需要网页登录 | [启用私有登录桌面](#docker-登录桌面) | 独立 Chromium 窗口 |
-| macOS 或 Linux 图形桌面 | [运行桌面命令](#其他桌面系统) | Chrome 或 Edge 登录 |
+按使用环境启动：[Windows 本机](#windows-本机) / [Docker Compose](#docker-compose) / [其他桌面系统](#其他桌面系统)。已部署旧版的用户请先[升级已有实例](#升级已有实例)。
+
+### 浏览器登录
+
+1. 在[账号管理](http://127.0.0.1:8080/cookie)点 **登录 Muse**。要添加其他账号，点「添加账号」，可选填备注，再点「登录 Muse」。
+2. 在打开的 `https://muse.ai/` 完成登录和验证。桌面版使用本机独立窗口，Docker Compose 直接在控制台内显示登录页。
+3. 登录窗口会自动关闭，控制台显示识别到的账号和 ID。核对后点 **确认绑定**，即可查看额度并进入对话。续登时从账号菜单选择「更新登录」，核对后点 **确认更新**。
+
+登录和确认共用 5 分钟。确认前可以随时取消，超时或身份不符时原账号保持不变。临时窗口与日常浏览器配置隔离。只有本次登录的会话会交给服务端验证，控制台只显示身份信息。后续对话通过 `muse-cli` 连接 Muse。
 
 ### Windows 本机
 
-安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)、[Node.js](https://nodejs.org/)（建议 22.12 或更高版本）和 Chrome 或 Edge。双击项目根目录的 `start-browser.cmd`，保持终端运行，打开 [账号管理](http://127.0.0.1:8080/cookie)。
+安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)、[Node.js](https://nodejs.org/)（建议 22.12 或更高版本）和 Chrome 或 Edge。在项目根目录运行：
 
-脚本首次启动会安装前端依赖并构建控制台。默认只监听本机，优先使用 Chrome。若当前目录已在运行 MuseConnect，请先正常停止旧进程。
+```powershell
+cd web
+npm ci
+npm run build
+cd ..
+uv run --locked muse-connect run --host 127.0.0.1
+```
 
-### Docker 单容器
+打开 [账号管理](http://127.0.0.1:8080/cookie)。普通启动会自动选择浏览器，优先使用 Chrome。以后启动只需最后一行命令，也可以双击 [Windows 启动器](./start-browser.cmd)。
+
+### Docker Compose
 
 首次部署时，在项目根目录复制配置模板：
 
@@ -68,38 +79,31 @@ cd MuseConnect
 cp .env.example .env
 ```
 
-将 `.env` 中的 `ADMIN_TOKEN` 示例值替换为强随机令牌，再启动服务。仅体验界面时可先设置 `MUSE_CONNECT_MOCK=true`。
+将 `.env` 中的 `ADMIN_TOKEN` 示例值替换为强随机令牌，再启动服务。使用真实账号时保持 `MUSE_CONNECT_MOCK=false`。
 
 ```bash
 mkdir -p data
 docker compose up -d --build
 ```
 
-打开 [账号管理](http://127.0.0.1:8080/cookie)，输入管理员令牌，点 **登录 Muse → 手动导入**，按页面指引粘贴 `muse.ai` 的 `hatch_sess`，点 **验证并保存**。需要网页登录时，改用下方的 Docker 登录桌面。
+打开 [账号管理](http://127.0.0.1:8080/cookie)，输入管理员令牌，点 **登录 Muse**。默认配置同时启动网关和隔离的 Chromium，登录窗口通过控制台的同源 WebSocket 连接。浏览器容器没有主机端口和数据卷。
 
 > Linux 上若数据卷无法写入，请为容器用户准备可写目录：`sudo install -d -o 10001 -g 10001 -m 0700 data`。
 
-### 浏览器登录
-
-1. 在 **账号管理** 点「登录 Muse」或「添加账号」。要续登已有账号，选该账号的「更新登录」。
-2. 选择 **浏览器登录 → 打开登录窗口**。Docker 用户再点「打开登录桌面」并输入桌面密码。
-3. 在临时窗口的 `https://muse.ai/` 完成登录和验证，保持窗口打开。回到控制台点 **我已登录，核对账号**。
-4. 对照账号名和 ID，点 **确认绑定** 或 **确认更新**。选择账号，点「进入对话」即可发送消息。
-
-请在 5 分钟内完成登录、核对和确认。取消、超时或身份不符时，保留原登录。临时窗口与日常浏览器配置隔离，核对后自动关闭。之后 MuseConnect 通过 `muse-cli` 的 Noise-XX 加密 WebSocket 与 Muse 通信。
-
-<details>
-<summary>登录窗口没有打开怎么办？</summary>
-
-- 桌面版请在运行 MuseConnect 的电脑上，从 `http://127.0.0.1:8080/cookie` 或 `localhost` 访问。
-- 首次使用时，Selenium Manager 会根据浏览器版本获取驱动。若配置了 Muse 代理，请将对应的 ChromeDriver 或 Edge WebDriver 加入 `PATH`。
-- 代理需要密码，或上游限制浏览器登录时，可在同一对话框切换到「手动导入」。
-
-</details>
-
 ### Docker 登录桌面
 
-按 [Docker 单容器](#docker-单容器) 准备 `.env` 和数据目录。另设独立的登录桌面密码，使用以下命令启动两个服务。示例在 Bash 中运行，密码从终端输入：
+登录页运行在部署 MuseConnect 的主机上，请只在自己信任的服务器上登录。远程访问使用 HTTPS，反向代理须保留原始 Host，正确传递 HTTPS 协议并支持 `/api/browser-login/screen` 的 WebSocket 升级。也可以仅转发控制台端口：
+
+```bash
+ssh -N -L 8080:127.0.0.1:8080 user@host
+```
+
+保持 SSH 连接，在本机打开 [账号管理](http://127.0.0.1:8080/cookie)。限制服务器 8080 端口的访问来源，保持浏览器的控制和屏幕端口仅在容器网络内可用。
+
+<details>
+<summary>沿用 v0.9.0 的独立登录桌面</summary>
+
+仅在需要旧版独立桌面时使用以下 Bash 命令。本模式额外映射 `127.0.0.1:7900`，点击「打开登录桌面」后输入单独设置的桌面密码。切回页内登录时直接使用上方的标准 Compose 命令。
 
 ```bash
 read -rsp "登录桌面密码: " MUSE_BROWSER_PASSWORD && echo
@@ -107,22 +111,25 @@ export MUSE_BROWSER_PASSWORD
 docker compose -f docker-compose.yml -f docker-compose.browser.yml up -d --build
 ```
 
-登录桌面只映射到主机的 `127.0.0.1:7900`，WebDriver 留在容器网络内。远程部署时，在自己的电脑上运行以下命令，将 `user@host` 换成服务器的 SSH 地址：
-
-```bash
-ssh -N -L 8080:127.0.0.1:8080 -L 7900:127.0.0.1:7900 user@host
-```
-
-保持 SSH 连接，打开 [本机账号管理](http://127.0.0.1:8080/cookie)，按 [浏览器登录](#浏览器登录) 完成绑定。请保持登录桌面私有，并限制服务器 8080 端口的访问来源。
+</details>
 
 ### 其他桌面系统
 
-在有图形桌面的 macOS 或 Linux 上安装 uv、Node.js 和浏览器，在项目根目录执行以下命令。使用 Edge 时将 `chrome` 换成 `edge`。
+在有图形桌面的 macOS 或 Linux 上安装 uv、Node.js 和 Chrome 或 Edge，在项目根目录执行：
 
 ```bash
 (cd web && npm ci && npm run build)
-MUSE_BROWSER_LOGIN=chrome uv run --locked --with selenium==4.55.0 muse-connect run --host 127.0.0.1
+uv run --locked muse-connect run --host 127.0.0.1
 ```
+
+<details>
+<summary>登录窗口没有打开怎么办？</summary>
+
+- 桌面版请在运行 MuseConnect 的电脑上打开 `http://127.0.0.1:8080/cookie` 或使用 `localhost`。首次启动浏览器时，Selenium Manager 会获取匹配的驱动。可通过进程环境变量 `MUSE_BROWSER_LOGIN=chrome` 或 `edge` 指定浏览器，`off` 关闭网页登录。
+- 使用 HTTP 或 HTTPS 代理时，驱动下载遵循 Muse 代理设置。使用 SOCKS 代理时请先将对应的 ChromeDriver 或 Edge WebDriver 加入 `PATH`。网页登录需要免密代理。
+- 无图形桌面的服务器请使用项目的默认 Compose 配置。若连接断开，点「重新连接」。单独运行网关镜像时没有浏览器服务，原有「手动导入」仍可用。
+
+</details>
 
 ## 同时使用多个 Muse 账号
 
@@ -148,9 +155,9 @@ MUSE_BROWSER_LOGIN=chrome uv run --locked --with selenium==4.55.0 muse-connect r
 ## 升级已有实例
 
 1. 等待正在执行的长任务结束，正常停止旧实例。**备份 `.env` 和完整的 `data/` 目录**。如果使用自定义数据目录，备份 `MUSE_CONNECT_DATA_DIR` 指向的位置，包含数据库、`muse-cli/`（含 `profiles.key`）和 `profiles/`。
-2. 下载并解压 [v0.9.0 源码](https://github.com/znc15/MuseConnect/releases/tag/v0.9.0)，沿用原配置和数据目录。Git 用户可在工作区无未提交改动时执行 `git fetch origin --tags`，再执行 `git switch --detach v0.9.0`。
-3. Windows 双击 `start-browser.cmd`；Docker 运行 `docker compose up -d --build`；已启用登录桌面的用户沿用[双服务启动命令](#docker-登录桌面)。本地源码运行时先在 `web/` 执行 `npm ci && npm run build`。
-4. 打开 [健康检查](http://127.0.0.1:8080/healthz)，确认 `version` 为 `0.9.0`。刷新控制台，核对「账号管理」中的服务账号、渠道分配和 YOLO 状态。
+2. 下载并解压 [v0.9.1 源码](https://github.com/znc15/MuseConnect/archive/refs/tags/v0.9.1.zip)，沿用原配置和数据目录。Git 用户可在工作区无未提交改动时执行 `git fetch origin --tags`，再执行 `git switch --detach v0.9.1`。
+3. 本机按[快速启动](#快速启动)重新安装前端依赖、构建并启动服务。Docker 执行 `docker compose up -d --build`，原先使用独立登录桌面的实例也可用这条命令切换为页内登录。
+4. 打开[健康检查](http://127.0.0.1:8080/healthz)，确认 `version` 为 `0.9.1`。刷新控制台，核对服务账号、渠道分配和 YOLO 状态。点「添加账号」应默认选中「网页登录」。
 
 从 v0.8.0 升级后，原服务账号仍是默认服务账号，保留原有 YOLO 设置。附加账号可分别开启 YOLO。需要回退时，停止新实例，恢复旧版源码和升级前的整套备份。
 
@@ -325,7 +332,7 @@ MUSE_YOLO_MODE=false                           # 初始账号的 YOLO 默认值
 
 - [nikships/muse-cli](https://github.com/nikships/muse-cli)（Noise-XX 协议层）
 - [ana52070/museai-acp](https://github.com/ana52070/museai-acp)（ACP 架构参考）
-- [beUI](https://beui.dev/)、[shadcn/ui](https://ui.shadcn.com/) 和 [Radix Colors](https://www.radix-ui.com/colors)（见 [THIRD_PARTY.md](./web/THIRD_PARTY.md)）
+- [beUI](https://beui.dev/)、[shadcn/ui](https://ui.shadcn.com/)、[Radix Colors](https://www.radix-ui.com/colors) 和 [noVNC](https://novnc.com/)（见 [THIRD_PARTY.md](./web/THIRD_PARTY.md)）
 - 感谢 [Linux DO](https://linux.do) 提供宣传平台。
 
 本项目基于 **[MIT License](./LICENSE)** 开源（`Copyright (c) 2026 znc15`）。完整版本历史见 [CHANGELOG.md](./CHANGELOG.md)。

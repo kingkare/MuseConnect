@@ -1,10 +1,17 @@
 # MuseConnect 项目接续
 
+## 2026-12-13 v0.9.1 默认网页登录
+
+- 用户要求在网页点登录，完成官网验证即自动识别，无需专用启动脚本或手动复制 Cookie。当前源码中「账号管理 → 登录 Muse」和续登直接开窗；添加账号可先填备注。确认绑定或更新后保存并请求额度，取消、超时和身份冲突保留原账号。手动导入仅作备选。
+- 普通安装包含 Selenium。桌面自动选择 Chrome 或 Edge，在本机回环地址打开控制台即可。默认 Compose 启动隔离的 Chromium，在控制台内显示官网；需自设管理员令牌，使用 localhost 或 HTTPS。原 `docker-compose.browser.yml` 只用于兼容独立桌面。单独运行网关镜像没有浏览器服务。
+- `web/browser_login.py` 在用户发起的临时窗口内自动检测登录，保留旧版显式核对接口；`web/login_display.py` 和 `components/console/login-screen.tsx` 通过同源 WebSocket 显示一次登录窗口。授权由管理员 API 签发，短时单次使用，结束登录立即断开；浏览器容器没有对外映射端口和账号数据卷。
+- Python 3.11.16 全量 1,126 项通过，Ruff、TypeScript、Vite 通过。Windows 下隔离测试由控制台单击打开 Chrome 的 Muse 官网登录页，未登录时保持等待，取消后关闭。模拟身份与显示服务实测识别、取消、绑定、额度、重连、错误身份拦截、续登及窄屏显示。Compose 规范和本机远程 WebDriver 会话通过；当前无 Docker，实际容器和本人真实账号登录仍待验证。
+- [v0.9.1 发布入口](https://github.com/znc15/MuseConnect/releases/tag/v0.9.1) / [与 v0.9.0 对比](https://github.com/znc15/MuseConnect/compare/v0.9.0...v0.9.1)。沿用源码发布；升级先备份 `.env` 和完整数据目录。桌面版需更新依赖并重建前端；Docker 使用新版默认 Compose 配置执行 `docker compose up -d --build`。
+
 ## 2026-12-13 v0.9.0 浏览器登录与多账号分配
 
 - 基于 v0.8.0。网页登录、核对身份、确认绑定和进入对话已打通，保留手动导入。「切换」只改变标签页；「账号管理 → 账号分配」设置全局服务账号、六个 IM 渠道和各 API Key 的归属。初始账号 ID 为 `default`，固定选它和跟随服务账号是两个独立选项。保存后立即生效，原账号文件保持原位。
-- Windows 双击 `start-browser.cmd`，在本机回环地址启动；其他桌面环境通过进程环境变量 `MUSE_BROWSER_LOGIN=chrome|edge` 和可选 Selenium 组件启用。Docker 叠加 `docker-compose.browser.yml`，独立登录桌面仅映射本机 7900，按 README 设置管理令牌和独立桌面密码。默认单容器无需该组件。
-- `web/browser_login.py` 管理单窗口、同源校验、一次性票据、5 分钟有效期和关闭清理；`web/login_window.py` 仅打开全新临时浏览器，用户主动核对后将本次登录交给既有网关验证。`web/accounts.py` 确认前使用临时连接，提交时复核 VM 身份；凭证不返回控制台。前端入口 `pages/cookie.tsx` 和 `components/console/browser-login.tsx`。
+- v0.9.0 发布包原先需单独启用浏览器和点击核对。当前方式见顶部「默认网页登录」。`web/login_window.py` 使用独立临时浏览器，登录票据有效期 5 分钟。`web/accounts.py` 确认前使用临时连接，提交时复核 VM 身份；凭证不返回控制台。前端入口 `pages/cookie.tsx` 和 `components/console/browser-login.tsx`。
 - `web/routing.py`、`web/accounts.py` 与 `components/console/account-routing.tsx` 管理分配、校验和持久化。管理员 API 为 `GET/PUT /api/account-routing`，修订号防止旧窗口覆盖。API 密钥按已认证身份分流，改序保留、移除解绑；每个账号独立管理 API 文件和会话。IM 消息、回复、审批和推送按渠道归属投递，远程 ACP 新线程随服务账号，已有线程固定到原账号。独立本机 ACP 沿用本机凭证。
 - 各账号独立保存 YOLO，开启后即使关闭控制台也继续自动审批。登录失效时通知可直达原账号更新登录，分配不自动回退。账号管理可见时依次同步各账号额度，总览只同步当前账号，约 5 分钟一次，保留最近 96 次成功结果。前端主题使用 Radix Colors，拉取后先在 `web/` 运行 `npm ci`。
 - 发布检查时复现 Python 3.11 同时唤醒与停止监听器导致设置保存挂起。`muse/watcher.py` 改用同任务的 `asyncio.timeout`，新增并发回归测试。Windows 插话测试等待时钟实际前进，保留原有严格期限断言。
