@@ -18,7 +18,7 @@ from fastapi import HTTPException, Request
 
 from muse_connect.channels.base import ChannelRegistry
 from muse_connect.core.router import MessageRouter
-from muse_connect.models import GatewayStatus, utc_now
+from muse_connect.models import ActivityEvent, GatewayStatus, utc_now
 from muse_connect.muse.base import MuseAuthError, MuseClient
 from muse_connect.muse.gateway import MuseGateway, _cookie_header, parse_cookie_input
 from muse_connect.muse.mock import MockMuseGateway
@@ -162,6 +162,7 @@ class AccountManager:
             on_auth_error=router.handle_auth_error,
             poll_interval=settings.muse_watch_interval_sec,
         )
+        router.approval_monitor = watcher.approvals
         workspace = _Workspace(
             replace(
                 self.service,
@@ -211,6 +212,26 @@ class AccountManager:
                     await workspace.context.watcher.stop()
             else:
                 workspace.users -= 1
+
+    async def history(self, key: str, limit: int) -> tuple[list[ActivityEvent], AppContext | None]:
+        # A saved profile's logs must remain available when the upstream login
+        # is exactly what failed. Reading diagnostics never opens a Muse socket.
+        if key == PRIMARY:
+            return await self.service.store.list_activities(limit), self.service
+        async with self._lock:
+            self._require(await self._records(), key)
+            if workspace := self._open.get(key):
+                ctx = workspace.context
+                return await ctx.store.list_activities(limit), ctx
+            path = self._settings(key).db_path
+            if self.mock or not path.is_file():
+                return [], None
+            store = StateStore(path)
+            try:
+                await store.initialize(read_only=True)
+                return await store.list_activities(limit), None
+            finally:
+                await store.close()
 
     async def list(self) -> list[dict]:
         records = await self._records()
@@ -414,6 +435,20 @@ class AccountManager:
                     quota = await fetch_quota(cookie, self.proxy)
             except QuotaError as exc:
                 quota, error = None, str(exc)
+                ctx = (
+                    self.service
+                    if key == PRIMARY
+                    else (self._open[key].context if key in self._open else None)
+                )
+                if ctx and record.get("quota_error") != error:
+                    await ctx.store.record_activity(
+                        kind="system",
+                        level="warn",
+                        title="额度读取失败",
+                        detail=error,
+                        channel="web",
+                        metadata={"code": "QUOTA_FAILED"},
+                    )
             async with self._lock:
                 records = await self._records()
                 record = self._require(records, key)

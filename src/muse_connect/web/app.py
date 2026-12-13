@@ -21,7 +21,8 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, WebSocket
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError
 from starlette.datastructures import UploadFile
 
@@ -32,6 +33,7 @@ from muse_connect.channels.base import ChannelRegistry
 from muse_connect.compat import routes as compat_routes
 from muse_connect.compat.engine import CompatEngine
 from muse_connect.config import Settings
+from muse_connect.core.diagnostics import failure_fields
 from muse_connect.core.router import MessageRouter
 from muse_connect.core.settings_manager import RuntimeSettingsManager
 from muse_connect.core.updater import UpdateChecker
@@ -49,6 +51,7 @@ from muse_connect.models import (
     MuseReply,
     utc_now,
 )
+from muse_connect.muse.approvals import ApprovalReadError
 from muse_connect.muse.base import MuseAuthError, MuseClient, MuseError
 from muse_connect.proxy import (
     ProxyManager,
@@ -57,8 +60,9 @@ from muse_connect.proxy import (
     ProxyValidationError,
 )
 from muse_connect.store import StateStore
-from muse_connect.web.accounts import AccountManager, account_id
+from muse_connect.web.accounts import PRIMARY, AccountManager, account_id
 from muse_connect.web.auth import token_matches, verify_admin_request
+from muse_connect.web.diagnostics import MAX_EVENTS, support_report
 
 if TYPE_CHECKING:
     from muse_connect.channels.onebot_v11 import OneBotV11Adapter
@@ -144,6 +148,10 @@ class _PushSendRequest(BaseModel):
 
 class _DecisionRequest(BaseModel):
     decision: str
+
+
+class _LogSelection(BaseModel):
+    ids: list[int] = Field(min_length=1, max_length=MAX_EVENTS)
 
 
 class _MockRequest(BaseModel):
@@ -363,7 +371,38 @@ def create_app(
         async with accounts.use(
             account_id(request), stream=request.url.path == "/api/events"
         ) as active:
-            yield active
+            started = monotonic()
+            try:
+                yield active
+            except (MuseAuthError, ApprovalReadError):
+                raise
+            except (MuseError, ProxyRequiredError) as exc:
+                # Record the operation only, never the URL, request body or SDK exception.
+                path = request.url.path
+                if path.endswith("/decide"):
+                    code = "APPROVAL_DECIDE_FAILED"
+                elif path == "/api/chat/send":
+                    code = "CHAT_SEND_FAILED"
+                elif path == "/api/chats/messages":
+                    code = "HISTORY_FAILED"
+                elif path.startswith("/api/chats"):
+                    code = "SESSION_FAILED"
+                elif path.startswith("/api/info/"):
+                    code = "INFO_FAILED"
+                else:
+                    code = "MUSE_REQUEST_FAILED"
+                await active.store.record_activity(
+                    kind="system",
+                    level="error",
+                    title="控制台请求失败",
+                    channel="web",
+                    metadata={
+                        "code": code,
+                        "duration_ms": round((monotonic() - started) * 1000),
+                        **failure_fields(exc),
+                    },
+                )
+                raise
 
     @api.get("/accounts")
     async def list_accounts() -> dict[str, Any]:
@@ -472,12 +511,16 @@ def create_app(
     @api.get("/status")
     async def status(context: AppContext = Depends(selected)) -> dict[str, Any]:
         gateway = await context.muse.get_status()
-        approvals = []
+        pending: int | None = 0
+        monitor = getattr(context.watcher, "approvals", None)
         if gateway.authenticated:
-            try:
-                approvals = await context.muse.list_pending_approvals()
-            except MuseError:
-                approvals = []
+            if monitor is not None:
+                pending = monitor.count
+            else:
+                try:
+                    pending = len(await context.muse.list_pending_approvals())
+                except MuseError:
+                    pending = None
         return {
             "version": __version__,
             "mock_mode": settings.muse_connect_mock,
@@ -487,7 +530,12 @@ def create_app(
             "push_targets": push_manager.config.channels,
             "proxy_configured": proxy_manager.is_configured,
             "proxy": proxy_manager.summary().model_dump(mode="json"),
-            "pending_approvals_count": len(approvals),
+            "pending_approvals_count": pending,
+            **(
+                {"yolo_mode": monitor.yolo(), "approval_read_failures": monitor.failures}
+                if monitor is not None
+                else {}
+            ),
             "active_bindings_count": len(await context.store.list_bindings()),
         }
 
@@ -498,7 +546,12 @@ def create_app(
     async def settings_saved(
         view: dict[str, Any], changed: list[str], *, title: str
     ) -> dict[str, Any]:
-        await context.store.record_activity(kind="system", title=title, channel="web")
+        await context.store.record_activity(
+            kind="system",
+            title=title,
+            channel="web",
+            metadata={"yolo_mode": settings.muse_yolo_mode} if "muse" in changed else {},
+        )
         return {
             "ok": True,
             "reloaded_sections": changed,
@@ -1121,7 +1174,16 @@ def create_app(
 
     @api.get("/approvals")
     async def approvals(context: AppContext = Depends(selected)) -> dict[str, Any]:
-        return {"approvals": await context.muse.list_pending_approvals()}
+        read = getattr(context.watcher, "read_approvals", context.muse.list_pending_approvals)
+        try:
+            return {"approvals": await read()}
+        except ApprovalReadError as exc:
+            delay = context.watcher.approvals.retry_in
+            raise HTTPException(
+                504 if exc.timeout else 503,
+                f"{exc}，后台将自动重试。",
+                headers={"Retry-After": str(delay)},
+            ) from None
 
     @api.post("/approvals/{approval_id}/decide")
     async def decide_approval(
@@ -1138,10 +1200,36 @@ def create_app(
 
     @api.get("/activities")
     async def activities(
+        request: Request,
         limit: int = Query(100, ge=1),
-        context: AppContext = Depends(selected),
     ) -> dict[str, Any]:
-        return {"activities": await context.store.list_activities(limit)}
+        rows, _ = await accounts.history(account_id(request), min(limit, MAX_EVENTS))
+        return {"activities": rows}
+
+    async def export_logs(request: Request, ids: list[int] | None = None) -> Response:
+        key = account_id(request)
+        rows, active = await accounts.history(key, MAX_EVENTS)
+        report = await support_report(
+            rows, ids, active, service=key == PRIMARY, mock=settings.muse_connect_mock
+        )
+        filename = report["exported_at"].strftime("MuseConnect-%Y%m%d-%H%M%SZ.json")
+        return Response(
+            json.dumps(jsonable_encoder(report), ensure_ascii=False, indent=2),
+            media_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @api.get("/activities/export")
+    async def export_history(request: Request) -> Response:
+        return await export_logs(request)
+
+    @api.post("/activities/export")
+    async def export_selection(request: Request, body: _LogSelection) -> Response:
+        return await export_logs(request, body.ids)
 
     @app.get("/api/events", dependencies=[Depends(require_stream_admin)])
     async def events(context: AppContext = Depends(selected)) -> StreamingResponse:
