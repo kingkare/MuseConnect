@@ -496,6 +496,7 @@ class MuseGateway(MuseClient):
     ) -> None:
         self.settings = settings
         self._profile_cookie = profile_cookie
+        self.login_expired = False
         self._expected_vm = expected_vm
         self._proxy_manager = proxy_manager or ProxyManager(settings)
         self._lock = asyncio.Lock()
@@ -642,6 +643,7 @@ class MuseGateway(MuseClient):
             self._followups = ReplyWindows()
         self._close_sync()
         self._gateway = gw
+        self.login_expired = False
         self._gateway_proxy = proxy
         self._quota_login = (gw.vm_id, header)
         self._status = GatewayStatus(
@@ -683,12 +685,16 @@ class MuseGateway(MuseClient):
                 last_error=str(exc),
                 last_checked_at=utc_now(),
             )
+            if isinstance(exc, MuseAuthError):
+                self.login_expired = self._status.cookie_present
             raise
         self._activate(gw, identity, header, proxy=proxy)
         return gw
 
     def _rpc_failed(self, operation: str, exc: Exception) -> MuseError:
         error = _upstream_error(operation, exc)
+        if isinstance(error, MuseAuthError):
+            self.login_expired = True
         if isinstance(error, MuseAuthError) or not isinstance(
             exc, (sdk.GatewayError, TimeoutError)
         ):

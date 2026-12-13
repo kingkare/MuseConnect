@@ -1,0 +1,34 @@
+# Optional, private desktop for interactive sign-in. Start alongside docker-compose.yml.
+services:
+  muse-connect:
+    build:
+      context: .
+      args:
+        MUSE_BROWSER_LOGIN: docker
+    environment:
+      MUSE_BROWSER_LOGIN: docker
+    networks: [default, login]
+    depends_on:
+      muse-browser:
+        condition: service_started
+
+  muse-browser:
+    image: selenium/standalone-chromium:156.0-chromedriver-156.0-grid-4.55.0-20261212
+    shm_size: 2gb
+    networks: [login]
+    ports:
+      - "127.0.0.1:7900:7900"
+    environment:
+      SE_VNC_PASSWORD: ${MUSE_BROWSER_PASSWORD:?Set a private desktop password}
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_NODE_SESSION_TIMEOUT: "320"
+      SE_SESSION_REQUEST_TIMEOUT: "20"
+      SE_ENABLE_TRACING: "false"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4444/status"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+networks:
+  login: {}

@@ -201,6 +201,10 @@ class MessageRouter:
         self.tts = tts
         self.push_manager = push_manager or PushConfigManager(settings)
         self.settings_manager = settings_manager
+        self.config_store = store
+        self.im_dispatch: Callable[[InboundMessage | ReactionEvent], Awaitable[bool]] | None = None
+        self.owns_channel: Callable[[ChannelType], bool] = lambda _: True
+        self.save_yolo: Callable[[bool], Awaitable[None]] | None = None
         self.wake_watcher = wake_watcher
         self.started_at = started_at if started_at is not None else utc_now()
         self._proxy_manager = proxy_manager or ProxyManager(settings)
@@ -275,6 +279,8 @@ class MessageRouter:
         if adapter is None or not (
             text or message.attachments or message.reply_to_text.strip() or message.is_voice_input
         ):
+            return
+        if self.im_dispatch and await self.im_dispatch(message):
             return
         # A callback's message_id refers to our own keyboard card, not a user message.
         react = (
@@ -660,11 +666,11 @@ class MessageRouter:
                     f"测试发送：成功 {result['sent_count']} 个，失败 {result['failed_count']} 个。",
                 ) and result["ok"]
             if subcommand in ("on", "off") and not value:
-                config = await manager.update(self.store, {"enabled": subcommand == "on"})
+                config = await manager.update(self.config_store, {"enabled": subcommand == "on"})
                 response = f"Muse 主动推送已{'开启' if config.enabled else '关闭'}。"
             elif subcommand == "here":
                 route, created = await manager.add_route(
-                    self.store,
+                    self.config_store,
                     PushRoute(
                         route_id=route_id,
                         channel=message.channel,
@@ -677,12 +683,12 @@ class MessageRouter:
                 label = f"：{route.label}" if route.label else ""
                 response = f"{'已订阅' if created else '已更新'}当前聊天{label}。"
             elif subcommand == "unbind" and not value:
-                if not await manager.remove_route(self.store, route_id):
+                if not await manager.remove_route(self.config_store, route_id):
                     return await self._say(adapter, message, "当前聊天未订阅。")
                 response = "已取消当前聊天的订阅。"
             elif subcommand == "mode" and value.lower() in ("all", "proactive"):
                 mode = "all_unhandled" if value.lower() == "all" else "proactive_only"
-                await manager.update(self.store, {"forward_mode": mode})
+                await manager.update(self.config_store, {"forward_mode": mode})
                 response = f"转发模式已切换为 {mode}。"
             else:
                 await self._say(adapter, message, f"用法：/push status\n{_PUSH_USAGE}")
@@ -858,7 +864,7 @@ class MessageRouter:
             if parts not in (["only", "on"], ["only", "off"]):
                 return "用法：/proxy 或 /proxy only on|off", False
             try:
-                view = await self._proxy_manager.set_proxy_only(self.store, parts[1] == "on")
+                view = await self._proxy_manager.set_proxy_only(self.config_store, parts[1] == "on")
             except ProxyValidationError as exc:
                 return str(exc), False
             await self.store.record_activity(
@@ -1607,6 +1613,8 @@ class MessageRouter:
             or not self._is_admin(reaction.channel, reaction.user_id)
         ):
             return
+        if self.im_dispatch and await self.im_dispatch(reaction):
+            return
         key = (reaction.channel, reaction.chat_id, reaction.message_id)
         if not (approval_id := self._approval_messages.get(key)):
             return
@@ -1652,11 +1660,15 @@ class MessageRouter:
     ) -> None:
         for adapter in self.channels.all():
             channel = adapter.channel_type
+            if not self.owns_channel(channel):
+                continue
             status = adapter.status()
             if not status.enabled or not status.connected:
                 continue
             admins, _, _ = self._allowlists(channel)
             for chat_id in sorted(admins):
+                if not self.owns_channel(channel):
+                    break
                 try:
                     await deliver(adapter, chat_id)
                 except Exception as exc:
@@ -1682,9 +1694,12 @@ class MessageRouter:
         attachments: list[Attachment] | None = None,
         *,
         choices: list[MuseChoiceGroup] | None = None,
+        manual: bool = False,
     ) -> dict[str, Any]:
         deliveries: list[PushDeliveryItem] = []
         for target in targets:
+            if not manual and not self.owns_channel(target["channel"]):
+                continue
             error = None
             try:
                 adapter = self._connected_adapter(target["channel"])
@@ -1777,6 +1792,8 @@ class MessageRouter:
         if not binding or binding.muse_session_id != message.session_id:
             return True
         channel = binding.channel
+        if not self.owns_channel(channel):
+            return True
         admins, users, groups = self._allowlists(channel)
         if binding.scope == ChatScope.GROUP:
             allowed = binding.chat_id in groups
@@ -1823,6 +1840,8 @@ class MessageRouter:
         if not config.enabled:
             return
         targets = self.push_manager.resolve_targets(self.channels, known_bindings=bindings)
+        if not any(self.owns_channel(c) for c in IM_CHANNELS):
+            return
         text = message.text
         if config.include_source_prefix and text:
             text = f"{_PUSH_PREFIX}\n{text}"
@@ -1835,6 +1854,7 @@ class MessageRouter:
         config = self.push_manager.config
         if (
             not config.enabled
+            or not self.owns_channel(binding.channel)
             or binding.channel.value not in config.channels
             or self._connected_adapter(binding.channel) is None
         ):
@@ -1863,6 +1883,7 @@ class MessageRouter:
         route_ids: list[str] | None = None,
         include_prefix: bool = False,
         target: dict[str, Any] | None = None,
+        known_bindings: list[SessionBinding] | None = None,
     ) -> dict[str, Any]:
         if not text.strip():
             raise ValueError("请输入要发送的消息。")
@@ -1882,7 +1903,9 @@ class MessageRouter:
                 self.channels,
                 only_channels=channels,
                 only_route_ids=route_ids,
-                known_bindings=await self.store.list_bindings(),
+                known_bindings=known_bindings
+                if known_bindings is not None
+                else await self.store.list_bindings(),
             )
         if not targets:
             raise ValueError(
@@ -1890,7 +1913,7 @@ class MessageRouter:
             )
         if include_prefix:
             text = f"{_PUSH_PREFIX}\n{text}"
-        result = await self._deliver_push(targets, text)
+        result = await self._deliver_push(targets, text, manual=True)
         await self._record_push("主动发送 IM 消息", result)
         return result
 
@@ -1902,7 +1925,9 @@ class MessageRouter:
         if arg not in ("on", "off"):
             return "用法：/yolo [on|off|status]", False
         enabled = arg == "on"
-        if self.settings_manager is not None:
+        if self.save_yolo is not None:
+            await self.save_yolo(enabled)
+        elif self.settings_manager is not None:
             await self.settings_manager.update(self.store, {"muse": {"yolo_mode": enabled}})
         else:
             self.settings.muse_yolo_mode = enabled
@@ -1915,7 +1940,7 @@ class MessageRouter:
             metadata={"yolo_mode": enabled},
         )
         return (
-            "YOLO 模式已开启：服务账号的 Muse 审批请求将全部自动放行。"
+            "YOLO 模式已开启：当前账号的 Muse 审批请求将全部自动放行。"
             if enabled
             else "YOLO 模式已关闭：Muse 审批请求将恢复人工确认。",
             True,

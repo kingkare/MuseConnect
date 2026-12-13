@@ -21,6 +21,10 @@ class QuotaError(Exception):
     """Safe to display; never include upstream response bodies or headers."""
 
 
+class QuotaAuthError(QuotaError):
+    """The login check rejected this session, as distinct from a plan restriction."""
+
+
 def _number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return None
@@ -97,9 +101,9 @@ def _request(method: str, url: str, headers: dict[str, str], proxy: str | None) 
         if response.status_code == 429:
             raise QuotaError("刷新过于频繁，请稍后再试。")
         if response.status_code in (401, 403):
-            raise QuotaError(
-                "请重新验证 Muse 登录。" if url == _AUTH else "当前账号无权读取订阅额度。"
-            )
+            if url == _AUTH:
+                raise QuotaAuthError("请重新登录 Muse。")
+            raise QuotaError("当前账号无权读取订阅额度。")
         if response.status_code != 200:
             raise QuotaError(f"额度服务暂不可用（HTTP {response.status_code}）。")
         payload = response.json()

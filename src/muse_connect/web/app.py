@@ -62,6 +62,7 @@ from muse_connect.proxy import (
 from muse_connect.store import StateStore
 from muse_connect.web.accounts import PRIMARY, AccountManager, account_id
 from muse_connect.web.auth import token_matches, verify_admin_request
+from muse_connect.web.browser_login import BrowserLogins
 from muse_connect.web.diagnostics import MAX_EVENTS, support_report
 
 if TYPE_CHECKING:
@@ -328,7 +329,8 @@ def create_app(
 ) -> FastAPI:
     compat = CompatEngine(context.settings, context.store, context.muse, context.router)
     proxy_manager = context.proxy_manager or ProxyManager(context.settings)
-    accounts = AccountManager(context, proxy_manager)
+    accounts = AccountManager(context, proxy_manager, compat)
+    browser_logins = BrowserLogins(accounts)
 
     @asynccontextmanager
     async def account_lifespan(app: FastAPI):
@@ -336,6 +338,7 @@ def create_app(
             try:
                 yield
             finally:
+                await browser_logins.close()
                 await accounts.close()
 
     app = FastAPI(
@@ -347,12 +350,14 @@ def create_app(
         openapi_url=None,
     )
     app.state.context = context
+    app.state.accounts = accounts
     settings = context.settings
     context.proxy_manager = proxy_manager
     push_manager = context.push_manager or context.router.push_manager
     settings_manager = context.settings_manager or RuntimeSettingsManager(settings)
     update_checker = context.update_checker or UpdateChecker(settings, proxy_manager)
     context.settings_manager = settings_manager
+    settings_manager.add_change_listener(accounts.settings_changed)
     context.update_checker = update_checker
     static_override = os.environ.get("MUSE_CONNECT_STATIC_DIR")
     static_dir = (
@@ -366,6 +371,7 @@ def create_app(
         verify_admin_request(request, settings, allow_query_token=True)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
+    api.include_router(browser_logins.router())
 
     async def selected(request: Request) -> AsyncIterator[AppContext]:
         async with accounts.use(
@@ -408,6 +414,14 @@ def create_app(
     async def list_accounts() -> dict[str, Any]:
         return {"accounts": await accounts.list()}
 
+    @api.get("/account-routing")
+    async def get_routing() -> dict:
+        return accounts.routing.view()
+
+    @api.put("/account-routing")
+    async def set_routing(request: Request) -> dict:
+        return await accounts.update_routing(await _read_settings_payload(request))
+
     @api.post("/accounts")
     async def add_account(request: Request) -> dict[str, Any]:
         # Read the body manually so validation errors never echo credentials.
@@ -420,6 +434,9 @@ def create_app(
             await accounts.verify(key)
         elif action == "quota":
             await accounts.refresh(key)
+        elif action == "yolo":
+            enabled = (await _read_settings_payload(request)).get("enabled")
+            await accounts.set_web_yolo(key, enabled)
         elif action == "rename":
             await accounts.rename(key, (await _read_settings_payload(request)).get("label"))
         elif action == "login":
@@ -669,6 +686,9 @@ def create_app(
             for thread in bridge_registry.list():
                 context.acp_threads.setdefault(thread.session_id, thread)
                 acp_owned.add(thread.session_id)
+        # External side chats have a pinned account but no upstream deletion rights.
+        for sid in accounts.acp_owners:
+            context.acp_threads.setdefault(sid, AcpRemoteThread(session_id=sid))
 
     async def remove_acp_thread(session_id: str) -> bool:
         if session_id not in context.acp_threads or session_id in acp_busy:
@@ -677,13 +697,15 @@ def create_app(
         try:
             if session_id in acp_owned:
                 try:
-                    await delete_muse_thread(context.muse, session_id)
+                    async with accounts.use(accounts.acp_owners.get(session_id, PRIMARY)) as owner:
+                        await delete_muse_thread(owner.muse, session_id)
                 except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
                     _LOG.warning("ACP bridge upstream cleanup failed (%s)", type(exc).__name__)
                 if bridge_registry is not None:
                     bridge_registry.discard(session_id)
                 acp_owned.discard(session_id)
             context.acp_threads.pop(session_id, None)
+            await accounts.remember_thread(session_id, None)
             return True
         finally:
             acp_busy.discard(session_id)
@@ -691,7 +713,8 @@ def create_app(
     @api.get("/acp/status")
     async def acp_status() -> dict[str, Any]:
         refresh_acp_threads()
-        gateway = await context.muse.get_status()
+        async with accounts.use(accounts.routing.current.service) as active:
+            gateway = await active.muse.get_status()
         status = AcpBridgeStatus(
             enabled=settings.acp_enabled,
             default_mode=settings.acp_default_mode,
@@ -706,8 +729,11 @@ def create_app(
                 context.acp_threads.values(), key=lambda thread: thread.last_used_at, reverse=True
             ),
         )
+        view = status.model_dump(mode="json")
+        for thread in view["active_remote_threads"]:
+            thread["account_id"] = accounts.acp_owners.get(thread["session_id"], PRIMARY)
         return {
-            **status.model_dump(mode="json"),
+            **view,
             "local_cli_command": "muse-connect acp",
             "remote_bridge_endpoint": "/api/acp",
         }
@@ -717,7 +743,10 @@ def create_app(
         require_acp()
         title = body.title.strip() or "ACP Session"
         try:
-            thread = await create_muse_thread(context.muse, title)
+            key = accounts.routing.current.service
+            async with accounts.acp_account(key) as active:
+                thread = await create_muse_thread(active.muse, title)
+                await accounts.remember_thread(thread.session_id, key)
         except (MuseError, ProxyRequiredError, ProxyValidationError) as exc:
             raise _acp_gateway_error(exc) from None
         if bridge_registry is not None:
@@ -741,13 +770,20 @@ def create_app(
             raise HTTPException(409, "该 ACP 会话正在处理请求。")
         acp_busy.add(session_id)
         try:
-            reply = await send_muse_prompt(
-                context.muse,
+            key = accounts.acp_owners.get(
                 session_id,
-                body.text,
-                mode=body.mode,
-                attachments=safe_attachments or None,
+                PRIMARY if session_id in context.acp_threads else accounts.routing.current.service,
             )
+            async with accounts.acp_account(key) as active:
+                reply = await send_muse_prompt(
+                    active.muse,
+                    session_id,
+                    body.text,
+                    mode=body.mode,
+                    attachments=safe_attachments or None,
+                )
+                if session_id not in accounts.acp_owners:
+                    await accounts.remember_thread(session_id, key)
             # An administrator can prompt an existing side chat. Track that use
             # without granting ACP ownership or permission to delete the chat.
             thread = context.acp_threads.get(session_id) or AcpRemoteThread(session_id=session_id)
@@ -966,9 +1002,14 @@ def create_app(
             wake()
 
     async def push_config_response() -> dict[str, Any]:
-        watcher = context.watcher
-        bindings = await context.store.list_bindings()
-        last_poll_at = getattr(watcher, "last_poll_at", None)
+        watchers = [ctx.watcher for ctx in accounts.im_contexts()]
+        bindings = await accounts.im_bindings()
+        last_poll_at = max(
+            (ts for w in watchers if (ts := getattr(w, "last_poll_at", None))), default=None
+        )
+        errors = [w.last_error for w in watchers if getattr(w, "last_error", None)]
+        if len(watchers) < len(accounts.routing.current.im_accounts()):
+            errors.append("部分渠道的 Muse 账号需要重新登录。")
         targets = push_manager.resolve_targets(context.channels, known_bindings=bindings)
         return {
             "config": push_manager.config.model_dump(mode="json"),
@@ -976,14 +1017,16 @@ def create_app(
             "resolved_targets": targets,
             "watcher": {
                 "poll_interval_sec": getattr(
-                    watcher, "poll_interval", settings.muse_watch_interval_sec
-                ),
+                    watchers[0], "poll_interval", settings.muse_watch_interval_sec
+                )
+                if watchers
+                else settings.muse_watch_interval_sec,
                 "last_poll_at": (
                     last_poll_at.isoformat().replace("+00:00", "Z") if last_poll_at else None
                 ),
-                "last_error": getattr(watcher, "last_error", None),
-                "watched_sessions": getattr(watcher, "watched_sessions_count", 0),
-                "forwarded_count": getattr(watcher, "forwarded_count", 0),
+                "last_error": "；".join(dict.fromkeys(errors)) or None,
+                "watched_sessions": sum(getattr(w, "watched_sessions_count", 0) for w in watchers),
+                "forwarded_count": sum(getattr(w, "forwarded_count", 0) for w in watchers),
             },
             "persisted": push_manager.persisted,
         }
@@ -1001,11 +1044,13 @@ def create_app(
             raise HTTPException(400, f"请检查推送配置字段 {field}。") from None
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
-        wake_watcher()
+        for active in accounts.im_contexts():
+            if wake := getattr(active.watcher, "wake", None):
+                wake()
         await context.store.record_activity(
             kind="push",
             title="已更新主动推送配置",
-            detail=f"推送{'已开启' if config.enabled else '已关闭'} · {len(config.routes)} 条订阅",
+            detail=f"推送{'已开启' if config.enabled else '已关闭'}，共 {len(config.routes)} 条订阅",
             channel="web",
         )
         return await push_config_response()
@@ -1019,15 +1064,28 @@ def create_app(
                 route_ids=body.route_ids,
                 include_prefix=body.include_prefix,
                 target=body.target,
+                known_bindings=await accounts.im_bindings(),
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from None
 
     @api.post("/push/poll-now")
     async def poll_push_now() -> dict[str, Any]:
-        if poll_now := getattr(context.watcher, "poll_now", None):
-            return await poll_now()
-        raise HTTPException(503, "当前 Muse 监听器暂不支持立即轮询。")
+        watchers = [ctx.watcher for ctx in accounts.im_contexts()]
+        if len(watchers) != len(accounts.routing.current.im_accounts()):
+            raise HTTPException(503, "部分渠道的 Muse 账号需要重新登录。")
+        if not all(hasattr(w, "poll_now") for w in watchers):
+            raise HTTPException(503, "当前 Muse 监听器暂不支持立即轮询。")
+        results = await asyncio.gather(*(w.poll_now() for w in watchers))
+        return {
+            "ok": all(r["ok"] for r in results),
+            "forwarded": sum(r["forwarded"] for r in results),
+            "watched_sessions": sum(r["watched_sessions"] for r in results),
+            "last_poll_at": max(
+                (r["last_poll_at"] for r in results if r["last_poll_at"]), default=None
+            ),
+            "error": "；".join(dict.fromkeys(r["error"] for r in results if r["error"])) or None,
+        }
 
     @api.post("/cookie")
     async def update_cookie(request: Request) -> dict[str, Any]:
@@ -1079,6 +1137,7 @@ def create_app(
 
     @api.post("/chats/action")
     async def chat_action(
+        request: Request,
         body: _ChatActionRequest,
         context: AppContext = Depends(selected),
     ) -> dict[str, Any]:
@@ -1097,14 +1156,16 @@ def create_app(
         if current.archived != (action == "unarchive"):
             raise HTTPException(409, "该对话的归档状态已变化，请刷新后再试。")
         if action == "archive":
-            if context is app.state.context:
-                refresh_acp_threads()
-                if any(b.muse_session_id == sid for b in await context.store.list_bindings()):
-                    raise HTTPException(409, "该对话仍绑定 IM 聊天，请先切换绑定。")
-                if sid in context.acp_threads or any(
-                    row["session_id"] == sid for row in await compat.sessions.visible()
-                ):
-                    raise HTTPException(409, "该对话正由 ACP 或 API 使用，请先结束对应会话。")
+            refresh_acp_threads()
+            if any(b.muse_session_id == sid for b in await context.store.list_bindings()):
+                raise HTTPException(409, "该对话仍绑定 IM 聊天，请先切换绑定。")
+            key = account_id(request)
+            engine = await accounts.engine(key)
+            if (
+                sid in app.state.context.acp_threads
+                and accounts.acp_owners.get(sid, PRIMARY) == key
+            ) or any(row["session_id"] == sid for row in await engine.sessions.visible()):
+                raise HTTPException(409, "该对话正由 ACP 或 API 使用，请先结束对应会话。")
             if context.router.session_busy(sid):
                 raise HTTPException(409, "Muse 正在回复，请稍后归档。")
 
@@ -1210,7 +1271,11 @@ def create_app(
         key = account_id(request)
         rows, active = await accounts.history(key, MAX_EVENTS)
         report = await support_report(
-            rows, ids, active, service=key == PRIMARY, mock=settings.muse_connect_mock
+            rows,
+            ids,
+            active,
+            service=key == accounts.routing.current.service,
+            mock=settings.muse_connect_mock,
         )
         filename = report["exported_at"].strftime("MuseConnect-%Y%m%d-%H%M%SZ.json")
         return Response(
@@ -1312,9 +1377,9 @@ def create_app(
             return
         await handle_reverse_ws(websocket)
 
-    api.include_router(compat_routes.admin_router(compat))
+    api.include_router(compat_routes.admin_router(compat, accounts.admin_engine))
     app.include_router(api)
-    app.include_router(compat_routes.public_router(compat, context.started_at))
+    app.include_router(compat_routes.public_router(compat, context.started_at, accounts.api_engine))
 
     @app.get("/{path:path}", include_in_schema=False, response_model=None)
     async def spa(path: str) -> FileResponse | HTMLResponse | JSONResponse:

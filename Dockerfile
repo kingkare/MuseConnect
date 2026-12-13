@@ -29,6 +29,8 @@ RUN apt-get update \
 COPY pyproject.toml README.md LICENSE ./
 COPY src/ ./src/
 RUN pip install --no-cache-dir .
+ARG MUSE_BROWSER_LOGIN=off
+RUN if [ "$MUSE_BROWSER_LOGIN" = "docker" ]; then pip install --no-cache-dir selenium==4.55.0; fi
 COPY --from=web-builder /web-static/ /app/src/muse_connect/web/static/
 
 USER muse

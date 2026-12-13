@@ -125,6 +125,7 @@ class CompatEngine:
         self.store = store
         self.muse = muse
         self.router = router
+        self.capacity = self
         self.sessions = CompatSessions(store, muse)
         file_dir = settings.data_dir / "compat_files"
         # The demo runtime uses an in-memory index; never sweep persisted user blobs with it.
@@ -152,11 +153,14 @@ class CompatEngine:
                     yield
                 finally:
                     # Detached turns must commit before the runtime closes Muse/SQLite.
-                    self._closing = True
-                    if self._jobs:
-                        await asyncio.gather(*self._jobs, return_exceptions=True)
+                    await self.close()
 
         return run
+
+    async def close(self) -> None:
+        self._closing = True
+        if self._jobs:
+            await asyncio.gather(*self._jobs, return_exceptions=True)
 
     def _spawn(self, coroutine: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
         task = asyncio.create_task(coroutine)
@@ -389,7 +393,7 @@ class CompatEngine:
         failed = True
         entry = target.key if target.mode != "ephemeral" else f"ephemeral:{uuid4().hex}"
         try:
-            async with self.sessions.locked(entry, lock_timeout), self._turn_slot():
+            async with self.sessions.locked(entry, lock_timeout), self.capacity._turn_slot():
                 result = await self._send(
                     policy, target, audit, ready, entry, limit, lock_timeout, repairs
                 )

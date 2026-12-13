@@ -321,8 +321,11 @@ def build_runtime(settings: Settings) -> FastAPI:
             await push_manager.load_from_store(store)
             stack.push_async_callback(muse.close)
             await muse.connect()
+            stack.push_async_callback(_app.state.accounts.close)
+            await _app.state.accounts.initialize()
             stack.push_async_callback(channel_manager.stop_all)
             await channel_manager.sync_all(start_now=True)
+            await _app.state.accounts.sync_watchers()
             if not settings_listener_registered:
                 settings_manager.add_change_listener(channel_manager.on_settings_changed)
                 settings_listener_registered = True

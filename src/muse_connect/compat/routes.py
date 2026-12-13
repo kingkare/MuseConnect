@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import ExitStack
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -342,8 +342,13 @@ async def _stream(
         yield chunk
 
 
-def public_router(engine: CompatEngine, created: datetime) -> APIRouter:
+def public_router(
+    engine: CompatEngine,
+    created: datetime,
+    resolve: Callable[[str], Awaitable[CompatEngine]] | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/v1")
+    root = engine
     settings = engine.settings
     models = {
         info["id"]: {
@@ -367,7 +372,8 @@ def public_router(engine: CompatEngine, created: datetime) -> APIRouter:
         action: Literal["models", "model", "count", "turn", "files", "content", "conversations"] = "turn",
         resource_id: str = "",
     ) -> Response:
-        audit = engine.begin(protocol)
+        engine = root
+        audit = None
         delegated = False
         failed = True
         headers: dict[str, str] = {}
@@ -376,8 +382,11 @@ def public_router(engine: CompatEngine, created: datetime) -> APIRouter:
             if settings.admin_token:
                 keys.append(settings.admin_token)
             fingerprint = _authorize(request, settings, keys)
+            root.admit(fingerprint)
+            if resolve and action not in ("models", "model", "count"):
+                engine = await resolve(fingerprint)
+            audit = engine.begin(protocol)
             audit.authorized = True
-            engine.admit(fingerprint)
             if action == "models":
                 failed = False
                 return JSONResponse(
@@ -462,7 +471,7 @@ def public_router(engine: CompatEngine, created: datetime) -> APIRouter:
             return _error(CompatError("兼容 API 处理失败，请检查服务状态。", 500), protocol, headers)
         finally:
             if not delegated:
-                await engine.finish(audit, failed)
+                await engine.finish(audit or engine.begin(protocol), failed)
 
     @router.get("/models")
     async def list_models(request: Request) -> Response:
@@ -519,12 +528,17 @@ def public_router(engine: CompatEngine, created: datetime) -> APIRouter:
     return router
 
 
-def admin_router(engine: CompatEngine) -> APIRouter:
+def admin_router(
+    engine: CompatEngine,
+    resolve: Callable[[Request], Awaitable[CompatEngine]] | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/compat")
+    root = engine
     settings = engine.settings
 
     @router.get("/status")
-    async def status() -> dict[str, Any]:
+    async def status(request: Request) -> dict[str, Any]:
+        engine = await resolve(request) if resolve else root
         files = await engine.files.list()
         return {
             "enabled": settings.api_enabled,
@@ -540,13 +554,14 @@ def admin_router(engine: CompatEngine) -> APIRouter:
                 "requests_total": engine.requests_total,
                 "active_requests": engine.active_requests,
                 "errors_total": engine.errors_total,
-                "rate_limited_total": engine.rate_limited_total,
+                "rate_limited_total": root.rate_limited_total,
                 "retried_total": engine.retried_total,
             },
         }
 
     @router.delete("/sessions/{conversation_key}", response_model=None)
-    async def delete(conversation_key: str) -> dict[str, Any] | JSONResponse:
+    async def delete(conversation_key: str, request: Request) -> dict[str, Any] | JSONResponse:
+        engine = await resolve(request) if resolve else root
         try:
             removed = await engine.sessions.delete(conversation_key, settings.api_lock_timeout_sec)
         except CompatError as exc:
@@ -558,6 +573,7 @@ def admin_router(engine: CompatEngine) -> APIRouter:
 
     @router.post("/cleanup", response_model=None)
     async def cleanup(request: Request) -> dict[str, Any] | JSONResponse:
+        engine = await resolve(request) if resolve else root
         try:
             body = await _json_body(request, optional=True)
             all_sessions = body.get("all", False)
