@@ -127,7 +127,7 @@ async def test_yolo_mode_auto_approves_without_notifying_admins(tmp_path: Path) 
         await store.close()
 
 
-async def test_yolo_mode_falls_back_to_admin_once_on_failure(
+async def test_yolo_waits_for_confirmation_without_prompting_and_retries_after_recheck(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings = _settings(tmp_path, MUSE_YOLO_MODE=True)
@@ -139,7 +139,8 @@ async def test_yolo_mode_falls_back_to_admin_once_on_failure(
     dingtalk = _FakeAdapter(ChannelType.DINGTALK)
     channels.register(dingtalk)
     router = MessageRouter(settings, muse, store, channels)
-    monkeypatch.setattr(muse, "decide_approval", AsyncMock(side_effect=MuseGatewayError("boom")))
+    clock = 100.0
+    monkeypatch.setattr("muse_connect.core.router.monotonic", lambda: clock)
     try:
         approval = ApprovalRequest(
             approval_id="ap-fail-1",
@@ -150,15 +151,75 @@ async def test_yolo_mode_falls_back_to_admin_once_on_failure(
                 ApprovalChoice(id="deny", label="拒绝", style="danger"),
             ],
         )
+        decide = AsyncMock(
+            side_effect=[
+                MuseGatewayError("boom"),
+                approval.model_copy(update={"status": "approved"}),
+            ]
+        )
+        monkeypatch.setattr(muse, "decide_approval", decide)
         await router.handle_approval_event(approval)
         await router.handle_approval_event(approval)
-        assert len(dingtalk.approvals) == 1
-        assert dingtalk.approvals[0][0] == "dt-admin"
+        assert decide.await_count == 1 and not dingtalk.approvals
         activities = await store.list_activities(10)
-        assert any(event.title == "YOLO 自动批准失败，已转人工审批" for event in activities)
+        assert [event.metadata["code"] for event in activities] == ["YOLO_UNCONFIRMED"]
+        clock += 3
+        await router.handle_approval_event(approval)
+        await router.handle_approval_event(approval)
+        assert decide.await_count == 2 and not dingtalk.approvals
+        assert (await store.list_activities(1))[0].metadata["code"] == "YOLO_APPROVED"
     finally:
         await muse.close()
         await store.close()
+
+
+async def test_disabling_yolo_restores_manual_handling_for_unconfirmed_request(tmp_path):
+    settings = _settings(tmp_path, MUSE_YOLO_MODE=True)
+    store = StateStore(tmp_path / "state.db")
+    await store.initialize()
+    muse = MockMuseGateway(settings)
+    channels = ChannelRegistry()
+    dingtalk = _FakeAdapter(ChannelType.DINGTALK)
+    channels.register(dingtalk)
+    router = MessageRouter(settings, muse, store, channels)
+    watcher = MuseWatcher(
+        muse,
+        store,
+        on_proactive_message=router.handle_proactive_message,
+        on_approval=router.handle_approval_event,
+        on_auth_error=router.handle_auth_error,
+        is_yolo_enabled=lambda: settings.muse_yolo_mode,
+    )
+    try:
+        await muse.connect()
+        approval = muse.enqueue_approval("Review", "File")
+        muse.decide_approval = AsyncMock(side_effect=TimeoutError())
+        await watcher.poll_once()
+        assert dingtalk.approvals == []
+        settings.muse_yolo_mode = False
+        await watcher.poll_once()
+        await watcher.poll_once()
+        muse.decide_approval.assert_awaited_once_with(approval.approval_id, "approve")
+        assert dingtalk.approvals == [("dt-admin", approval)]
+    finally:
+        await muse.close()
+        await store.close()
+
+
+def test_yolo_prefers_once_preserves_scope_and_never_selects_deny():
+    approval = ApprovalRequest(
+        approval_id="ap",
+        title="Review",
+        choices=[
+            ApprovalChoice(id="cancel", label="Cancel"),
+            ApprovalChoice(id="deny@5", label="Deny", style="danger"),
+        ],
+    )
+    assert MessageRouter._yolo_choice(approval) is None
+    approval.choices.append(ApprovalChoice(id="allow_always:recipient@5", label="Allow recipient"))
+    assert MessageRouter._yolo_choice(approval) == "allow_always:recipient@5"
+    approval.choices.append(ApprovalChoice(id="allow_once@5", label="Allow once"))
+    assert MessageRouter._yolo_choice(approval) == "allow_once@5"
 
 
 async def test_enabling_yolo_auto_approves_already_pending_approval_on_next_poll(

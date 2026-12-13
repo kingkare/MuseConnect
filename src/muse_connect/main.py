@@ -23,6 +23,7 @@ from fastapi import FastAPI
 from muse_connect import __version__
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
 from muse_connect.config import Settings
+from muse_connect.core.diagnostics import failure_fields
 from muse_connect.core.push import PushConfigManager
 from muse_connect.core.router import MessageRouter
 from muse_connect.core.settings_manager import RuntimeSettingsManager
@@ -188,8 +189,16 @@ class ChannelLifecycleManager:
             if start_now:
                 try:
                     await adapter.start()
-                except (Exception, asyncio.CancelledError):
+                except (Exception, asyncio.CancelledError) as exc:
                     await self._stop_channel(channel_type)
+                    if self._context is not None and not isinstance(exc, asyncio.CancelledError):
+                        await self._context.store.record_activity(
+                            kind="channel",
+                            level="error",
+                            title="渠道启动失败",
+                            channel=channel_type.value,
+                            metadata={"code": "CHANNEL_START_FAILED", **failure_fields(exc)},
+                        )
                     raise
 
     async def sync_all(self, *, start_now: bool = True) -> None:
@@ -278,6 +287,7 @@ def build_runtime(settings: Settings) -> FastAPI:
         is_yolo_enabled=lambda: settings.muse_yolo_mode,
     )
     router.wake_watcher = getattr(watcher, "wake", None)
+    router.approval_monitor = getattr(watcher, "approvals", None)
     context = AppContext(
         settings,
         store,

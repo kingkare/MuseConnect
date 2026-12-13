@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from muse_connect import __version__
 from muse_connect.channels.base import ChannelAdapter, ChannelRegistry
 from muse_connect.config import Settings
+from muse_connect.core.diagnostics import failure_fields
 from muse_connect.core.formatter import (
     format_for_channel,
     split_telegram_markdown,
@@ -47,6 +48,7 @@ from muse_connect.models import (
     VoiceMode,
     utc_now,
 )
+from muse_connect.muse.approvals import ApprovalMonitor, retry_delay
 from muse_connect.muse.base import (
     MuseAuthError,
     MuseClient,
@@ -212,6 +214,8 @@ class MessageRouter:
         self._deciding_approvals: set[str] = set()
         self._settled_approvals: dict[str, str] = {}
         self._notified_approvals: dict[str, None] = {}
+        self._yolo_retries: dict[str, tuple[int, float]] = {}
+        self.approval_monitor: ApprovalMonitor | None = None
         self._pick_seq = 0
         self._pick_tokens: dict[str, tuple[str, str, str, str]] = {}
         self._chat_choices: dict[str, list[str]] = {}
@@ -297,6 +301,7 @@ class MessageRouter:
                     kind="message",
                     title="Muse 请求失败",
                     channel=message.channel.value,
+                    metadata={"code": "MUSE_REQUEST_FAILED", **failure_fields(exc)},
                 )
                 await self._say(adapter, message, _MUSE_FAILURE)
         except asyncio.CancelledError:
@@ -762,7 +767,11 @@ class MessageRouter:
             case "usage":
                 return "MuseConnect 暂未接入用量查询。"
             case "approvals":
-                approvals = await self.muse.list_pending_approvals()
+                approvals = (
+                    await self.approval_monitor.read(self.muse)
+                    if self.approval_monitor
+                    else await self.muse.list_pending_approvals()
+                )
                 return _info_list("待审批", [f"{a.title} · {a.approval_id}" for a in approvals])
             case "tasks":
                 rows = []
@@ -1180,6 +1189,14 @@ class MessageRouter:
                     return False
             except Exception as exc:
                 if message.channel != ChannelType.DINGTALK:
+                    await self.store.record_activity(
+                        level="error",
+                        kind="channel",
+                        title="消息发送失败",
+                        channel=message.channel.value,
+                        session_id=binding.muse_session_id,
+                        metadata={"code": "DELIVERY_FAILED", **failure_fields(exc)},
+                    )
                     raise
                 await self._report_reply_failure(message.channel, item, exc)
                 ok = False
@@ -1387,6 +1404,7 @@ class MessageRouter:
                 )
             return reply
 
+        started = monotonic()
         heartbeat = None
         if (
             message is not None
@@ -1420,7 +1438,11 @@ class MessageRouter:
             title="Muse 回复超时" if reply.timed_out else "Muse 已回复",
             channel=channel.value,
             session_id=session_id,
-            metadata={"last_seq": reply.last_seq},
+            metadata={
+                "last_seq": reply.last_seq,
+                "duration_ms": round((monotonic() - started) * 1000),
+                "code": "MUSE_REPLY_TIMEOUT" if reply.timed_out else "MUSE_REPLY_OK",
+            },
         )
         return reply
 
@@ -1491,6 +1513,12 @@ class MessageRouter:
         self, approval_id: str, decision: str, *, channel: ChannelType
     ) -> ApprovalRequest:
         approval = await self.muse.decide_approval(approval_id, decision)
+        if approval.status != "pending":
+            if self.approval_monitor:
+                self.approval_monitor.resolved(approval_id)
+            self._settled_approvals[approval_id] = approval.status
+            if len(self._settled_approvals) > _APPROVAL_CARD_LIMIT:
+                del self._settled_approvals[next(iter(self._settled_approvals))]
         await self.store.record_activity(
             kind="approval",
             title="已提交审批决定",
@@ -1531,10 +1559,6 @@ class MessageRouter:
             approval = await self.decide_approval(approval_id, decision, channel=channel)
             if approval.status == "pending":
                 return approval, False
-            self._settled_approvals[approval_id] = approval.status
-            if len(self._settled_approvals) > _APPROVAL_CARD_LIMIT:
-                del self._settled_approvals[next(iter(self._settled_approvals))]
-
             cards = (
                 {source_key: source.scope} if source is not None and source_key is not None else {}
             )
@@ -1635,12 +1659,13 @@ class MessageRouter:
             for chat_id in sorted(admins):
                 try:
                     await deliver(adapter, chat_id)
-                except Exception:
+                except Exception as exc:
                     await self.store.record_activity(
                         level="warn",
                         kind="channel",
                         title="频道通知发送失败",
                         channel=channel.value,
+                        metadata={"code": "DELIVERY_FAILED", **failure_fields(exc)},
                     )
 
     def _connected_adapter(self, channel: ChannelType) -> ChannelAdapter | None:
@@ -1733,10 +1758,17 @@ class MessageRouter:
             level="error",
             kind="message",
             channel=channel.value,
-            title="钉钉回复未确认送达" if channel == ChannelType.DINGTALK else "Telegram 回复未确认送达",
+            title="钉钉回复未确认送达"
+            if channel == ChannelType.DINGTALK
+            else "Telegram 回复未确认送达",
             detail="请在对话台查看原文。",
             session_id=item.session_id,
-            metadata={"seq": item.seq, "error": type(exc).__name__},
+            metadata={
+                "seq": item.seq,
+                "error": type(exc).__name__,
+                "code": "DELIVERY_FAILED",
+                **failure_fields(exc),
+            },
         )
 
     async def deliver_followup(self, message: FollowupMessage) -> bool:
@@ -1883,65 +1915,107 @@ class MessageRouter:
             metadata={"yolo_mode": enabled},
         )
         return (
-            "YOLO 模式已开启：Muse 的文件上传与操作审批将自动批准。"
+            "YOLO 模式已开启：服务账号的 Muse 审批请求将全部自动放行。"
             if enabled
             else "YOLO 模式已关闭：Muse 审批请求将恢复人工确认。",
             True,
         )
 
-    @classmethod
-    def _yolo_choice(cls, approval: ApprovalRequest) -> str:
-        choice = cls._reaction_choice(approval, approve=True)
-        if choice != "yes" or not approval.choices:
-            return choice
+    @staticmethod
+    def _yolo_choice(approval: ApprovalRequest) -> str | None:
+        # Prefer allowing this request, so switching YOLO off still takes effect.
+        allowed = {}
         for item in approval.choices:
             if item.style != "danger":
-                return item.id
-        return choice
+                kind = item.id.partition(":")[0].partition("@")[0].casefold()
+                allowed.setdefault(kind, item.id)
+        for kind in ("allow_once", "approve", "yes", "allow", "allow_session", "allow_always"):
+            if kind in allowed:
+                return allowed[kind]
+        return "yes" if not approval.choices else None
 
-    async def handle_approval_event(self, approval: ApprovalRequest) -> None:
-        if approval.approval_id in self._settled_approvals:
+    async def _auto_approve(self, approval: ApprovalRequest) -> None:
+        aid = approval.approval_id
+        failures, due = self._yolo_retries.get(aid, (0, 0))
+        if aid in self._deciding_approvals or monotonic() < due:
             return
-        if self.settings.muse_yolo_mode:
-            if approval.approval_id in self._deciding_approvals:
-                return
-            decision = self._yolo_choice(approval)
+        decision = self._yolo_choice(approval)
+        started = monotonic()
+        result = None
+        failure_code = "YOLO_UNCONFIRMED" if decision else "YOLO_NO_ALLOW"
+        failure = {}
+        if decision:
             try:
                 result = await self._resolve_approval(
-                    approval.approval_id, decision, channel=ChannelType.WEB, source=None
+                    aid, decision, channel=ChannelType.WEB, source=None
                 )
             except MuseAuthError as exc:
                 await self.handle_auth_error(str(exc))
                 return
-            except (MuseError, ProxyRequiredError) as exc:
+            except (MuseError, ProxyRequiredError, TimeoutError) as exc:
+                failure = failure_fields(exc)
+                if failure.get("failure") == "timeout":
+                    failure_code = "YOLO_SUBMIT_TIMEOUT"
                 proxy_error = exc if isinstance(exc, ProxyRequiredError) else exc.__cause__
-                if isinstance(proxy_error, ProxyRequiredError):
+                if isinstance(proxy_error, ProxyRequiredError) and not failures:
                     await self._record_proxy_block(proxy_error, ChannelType.WEB)
-                if approval.approval_id not in self._notified_approvals:
-                    await self.store.record_activity(
-                        level="warn",
-                        kind="approval",
-                        title="YOLO 自动批准失败，已转人工审批",
-                        detail=approval.title,
-                        session_id=approval.session_id,
-                        metadata={"approval_id": approval.approval_id, "decision": decision},
-                    )
-            else:
-                if result is not None and result[0].status != "pending":
-                    await self.store.record_activity(
-                        level="info",
-                        kind="approval",
-                        title="YOLO 模式已自动批准",
-                        detail=approval.title,
-                        session_id=approval.session_id,
-                        metadata={
-                            "approval_id": approval.approval_id,
-                            "decision": decision,
-                            "status": result[0].status,
-                            "yolo": True,
-                        },
-                    )
-                    return
+
+        status = result[0].status if result else "unknown"
+        meta = {
+            "approval_id": aid,
+            "yolo": True,
+            "status": status,
+            "duration_ms": round((monotonic() - started) * 1000),
+        }
+        if status in ("approved", "denied", "expired"):
+            self._yolo_retries.pop(aid, None)
+            await self.store.record_activity(
+                kind="approval",
+                level="success" if status == "approved" else "warn",
+                title={
+                    "approved": "YOLO 模式已自动批准",
+                    "denied": "Muse 未允许此操作",
+                    "expired": "Muse 审批请求已过期",
+                }[status],
+                detail=approval.title,
+                session_id=approval.session_id,
+                metadata={**meta, "code": "YOLO_" + status.upper(), "failures": failures},
+            )
+            return
+
+        # A timeout may follow a successful write. Only a fresh list AND a fresh
+        # detail read showing the same pending ID can trigger another decision.
+        failures += 1
+        delay = retry_delay(failures)
+        self._yolo_retries[aid] = (failures, monotonic() + delay)
+        if len(self._yolo_retries) > _APPROVAL_CARD_LIMIT:
+            self._yolo_retries.pop(next(iter(self._yolo_retries)))
+        if failures & (failures - 1) == 0:
+            await self.store.record_activity(
+                level="warn",
+                kind="approval",
+                title="YOLO 正在等待审批确认" if decision else "Muse 未提供允许选项",
+                detail="下次检查时将重新核对请求状态。",
+                session_id=approval.session_id,
+                metadata={
+                    **meta,
+                    "code": failure_code,
+                    **failure,
+                    "failures": failures,
+                    "retry_sec": delay,
+                },
+            )
+
+    async def handle_approval_event(self, approval: ApprovalRequest) -> None:
+        if approval.approval_id in self._settled_approvals:
+            if self.approval_monitor:
+                self.approval_monitor.resolved(approval.approval_id)
+            return
+        if self.settings.muse_yolo_mode:
+            await self._auto_approve(approval)
+            return
+
+        self._yolo_retries.pop(approval.approval_id, None)
 
         if approval.approval_id in self._notified_approvals:
             return

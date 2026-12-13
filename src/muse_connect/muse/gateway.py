@@ -28,6 +28,7 @@ from muse_cli import gateway as sdk
 from muse_cli.bridge import approval_row
 
 from muse_connect.config import Settings
+from muse_connect.core.diagnostics import MuseRequestError
 from muse_connect.core.formatter import is_http_link, strip_muse_placeholders
 from muse_connect.models import (
     ApprovalChoice,
@@ -49,6 +50,12 @@ from muse_connect.models import (
     MuseTaskInfo,
     PollEventsResult,
     utc_now,
+)
+from muse_connect.muse.approvals import (
+    READ_TIMEOUT,
+    ApprovalDecisionError,
+    ApprovalReadError,
+    UnavailableApprovals,
 )
 from muse_connect.muse.base import (
     MuseAuthError,
@@ -247,7 +254,9 @@ def _upstream_error(operation: str, exc: Exception, *, opening: bool = False) ->
             return MuseAuthError(_AUTH_EXPIRED)
     detail = f"（HTTP {status}）" if status > 0 else ""
     result = "超时" if isinstance(exc, TimeoutError) else "失败"
-    return MuseGatewayError(f"Muse {operation}{result}{detail}。")
+    return MuseRequestError(
+        f"Muse {operation}{result}{detail}。", timeout=isinstance(exc, TimeoutError), status=status
+    )
 
 
 def _seq(event: dict[str, Any]) -> int:
@@ -1355,29 +1364,32 @@ class MuseGateway(MuseClient):
     async def list_pending_approvals(self) -> list[ApprovalRequest]:
         def fetch(gw: sdk.Gateway) -> dict[str, Any]:
             try:
-                return _object(gw.call_json("egress.approvals", body={}, timeout=5))
+                return _object(gw.call_json("egress.approvals", body={}, timeout=READ_TIMEOUT))
+            except TimeoutError:
+                # A slow Sentinel read says nothing about the chat socket or login.
+                raise ApprovalReadError(timeout=True) from None
             except sdk.GatewayError as exc:
                 status = _int(exc.status)
                 # Sentinel approvals is a separate optional service on the Muse VM.
                 # Never treat an absent/unauthorized Sentinel endpoint as Cookie expiry
                 # while the core chat session is still valid.
-                if status in (404, 501, 503):
-                    _LOG.info("Muse sentinel approvals unavailable (HTTP %s)", status)
-                    return {}
                 if status in (401, 403):
                     try:
                         gw.call_json("chat.unread_count", timeout=5)
-                    except Exception:
-                        raise exc from None
-                    _LOG.warning(
-                        "Muse sentinel approvals rejected (HTTP %s) while chat session is active; "
-                        "treating approvals as disabled for this account",
-                        status,
-                    )
-                    return {}
-                raise
+                    except sdk.GatewayError as chat_error:
+                        if chat_error.status in (401, 403):
+                            raise sdk.GatewayError(401, "authentication expired") from None
+                        raise ApprovalReadError(status=_int(chat_error.status)) from None
+                    except TimeoutError:
+                        raise ApprovalReadError(timeout=True) from None
+                raise ApprovalReadError(status=status) from None
 
-        data = await self._rpc("读取审批", fetch)
+        try:
+            data = await self._rpc("读取审批", fetch)
+        except ApprovalReadError as exc:
+            if exc.status_code in (401, 403, 404, 501, 503):
+                return UnavailableApprovals(exc.status_code)
+            raise
         entries = next(
             (
                 data[key]
@@ -1434,10 +1446,17 @@ class MuseGateway(MuseClient):
                 body["always_scope"] = scope
                 if kind == "allow_always":
                     body["allow_always_scope"] = scope
-            result = _object(gw.call_json("egress.approval.decide", path_params=params, body=body))
+            result = gw.call_json("egress.approval.decide", path_params=params, body=body)
+            if not isinstance(result, dict):
+                raise ApprovalDecisionError()
             resolved = _object(result.get("approval", result))
             status = resolved.get("status")
+            if result.get("ok") is False or resolved.get("ok") is False:
+                raise ApprovalDecisionError()
             if status not in ("approved", "denied", "expired", "pending"):
+                # call_json unwraps a successful empty 2xx result into {}.
+                if status is not None or (result and result.get("ok") is not True):
+                    raise ApprovalDecisionError()
                 status = "denied" if _denies(kind) else "approved"
             return approval.model_copy(
                 update={
@@ -1449,7 +1468,17 @@ class MuseGateway(MuseClient):
                 }
             )
 
-        return await self._rpc("提交审批", decide)
+        def submit(gw: sdk.Gateway) -> ApprovalRequest:
+            try:
+                return decide(gw)
+            except TimeoutError:
+                raise ApprovalDecisionError(timeout=True) from None
+            except sdk.GatewayError as exc:
+                if exc.status == 401:
+                    raise
+                raise ApprovalDecisionError(status=_int(exc.status)) from None
+
+        return await self._rpc("提交审批", submit)
 
     async def get_overview_info(self) -> MuseOverviewInfo:
         def fetch(gw: sdk.Gateway) -> MuseOverviewInfo:

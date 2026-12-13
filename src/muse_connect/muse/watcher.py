@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from muse_connect.core.diagnostics import failure_fields
 from muse_connect.models import (
     ApprovalRequest,
     MuseMessage,
@@ -16,6 +18,7 @@ from muse_connect.models import (
     SessionBinding,
     utc_now,
 )
+from muse_connect.muse.approvals import ApprovalMonitor, ApprovalReadError
 from muse_connect.muse.base import MuseAuthError, MuseClient
 from muse_connect.muse.followups import FollowupMessage
 from muse_connect.store import StateStore
@@ -80,11 +83,12 @@ class MuseWatcher:
         self._should_watch_bound_sessions = should_watch_bound_sessions
         self._on_bound_session_message = on_bound_session_message
         self._is_push_enabled = is_push_enabled
-        self._is_yolo_enabled = is_yolo_enabled
+        self.approvals = ApprovalMonitor(store, is_yolo_enabled or (lambda: False))
         self._followup_cursors = followup_cursors
         self._on_followup = on_followup
         self._auth_alerted = False
         self._failures = 0
+        self._failed_sessions: set[str] = set()
         self._poll_lock = asyncio.Lock()
         self._wake_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
@@ -106,6 +110,7 @@ class MuseWatcher:
     def wake(self) -> None:
         self._failures = 0
         self._auth_alerted = False
+        self.approvals.wake()
         self._wake_event.set()
 
     async def _run(self) -> None:
@@ -218,6 +223,7 @@ class MuseWatcher:
             watch_bound = False
         if not watch_bound and not direct:
             self.watched_sessions_count = 1
+            self._failed_sessions.clear()
             return
 
         by_session: dict[str, list[SessionBinding]] = {}
@@ -230,28 +236,68 @@ class MuseWatcher:
                 by_session.setdefault(sid, [])
 
         self.watched_sessions_count = 1 + len(by_session)
+        self._failed_sessions.intersection_update(by_session)
         for sid, bindings in by_session.items():
             try:
                 key = f"muse:session_last_seq:{sid}"
                 stored = await self.store.get_kv(key)
                 if stored is None and sid not in direct:
                     await self._snapshot_cursor(sid, key)
-                    continue
-                # For newly created chats, history can already contain the second reply.
-                cursor = int(stored) if stored is not None else direct[sid]
-                safe = await self._poll_session(
-                    sid,
-                    cursor,
-                    include_quoted=include_quoted,
-                    push_enabled=push_enabled and bool(bindings),
-                    bindings=bindings,
-                )
-                if stored is None or safe > cursor:
-                    await self.store.set_kv(key, str(safe))
+                else:
+                    # For newly created chats, history can already contain the second reply.
+                    cursor = int(stored) if stored is not None else direct[sid]
+                    safe = await self._poll_session(
+                        sid,
+                        cursor,
+                        include_quoted=include_quoted,
+                        push_enabled=push_enabled and bool(bindings),
+                        bindings=bindings,
+                    )
+                    if stored is None or safe > cursor:
+                        await self.store.set_kv(key, str(safe))
             except MuseAuthError:
                 raise
             except Exception as exc:
-                _LOG.warning("Muse watcher skipped side chat %r (%s)", sid, type(exc).__name__)
+                if sid not in self._failed_sessions:
+                    self._failed_sessions.add(sid)
+                    _LOG.warning("Muse watcher skipped side chat %r (%s)", sid, type(exc).__name__)
+                    await self._network_event("Muse 子对话轮询失败", "WATCH_SIDE_FAILED", sid, exc)
+            else:
+                if sid in self._failed_sessions:
+                    self._failed_sessions.remove(sid)
+                    await self._network_event("Muse 子对话轮询已恢复", "WATCH_SIDE_RECOVERED", sid)
+
+    async def _network_event(
+        self, title: str, code: str, sid: str | None = None, error: Exception | None = None
+    ) -> None:
+        # A full or temporarily locked database must not stop the polling task.
+        with suppress(sqlite3.Error):
+            await self.store.record_activity(
+                level="success" if error is None else "warn",
+                kind="network",
+                title=title,
+                session_id=sid,
+                metadata={"code": code, **(failure_fields(error) if error else {})},
+            )
+
+    async def read_approvals(self) -> list[ApprovalRequest]:
+        return await self.approvals.read(self.muse)
+
+    async def _poll_approvals(self) -> None:
+        if self.approvals.retry_in:
+            return
+        try:
+            pending = await self.read_approvals()
+        except ApprovalReadError:
+            # The monitor already scheduled a retry. Chat polling stays on its own cadence.
+            return
+        for approval in pending:
+            # A failed automatic decision must still be eligible for manual notification
+            # if the administrator subsequently turns YOLO off.
+            if self.approvals.yolo() or await self.store.mark_event_handled(
+                f"approval:{approval.approval_id}", origin_channel="watcher"
+            ):
+                await self.on_approval(approval)
 
     async def _poll(self) -> None:
         try:
@@ -262,13 +308,7 @@ class MuseWatcher:
             await self._poll_main(include_quoted=include_quoted, push_enabled=push_enabled)
             await self._poll_bound_sessions(include_quoted=include_quoted, push_enabled=push_enabled)
 
-            yolo = bool(self._is_yolo_enabled and self._is_yolo_enabled())
-            for approval in await self.muse.list_pending_approvals():
-                marked = await self.store.mark_event_handled(
-                    f"approval:{approval.approval_id}", origin_channel="watcher"
-                )
-                if marked or yolo:
-                    await self.on_approval(approval)
+            await self._poll_approvals()
         except MuseAuthError as exc:
             self.last_error = str(exc)
             self._failures = min(6, self._failures + 1)
@@ -282,7 +322,11 @@ class MuseWatcher:
             self.last_error = f"{type(exc).__name__}: {exc}"
             self._failures = min(6, self._failures + 1)
             _LOG.warning("Muse watcher will retry (%s)", type(exc).__name__)
+            if self._failures == 1:
+                await self._network_event("Muse 消息轮询失败", "WATCH_POLL_FAILED", error=exc)
         else:
+            if self._failures and not self._auth_alerted:
+                await self._network_event("Muse 消息轮询已恢复", "WATCH_POLL_RECOVERED")
             self.last_error = None
             self._auth_alerted = False
             self._failures = 0
