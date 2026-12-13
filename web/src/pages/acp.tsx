@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import { AlertDialog } from "radix-ui";
 import { copyText } from "@/components/console/copy";
+import { accountName, type Accounts } from "@/components/console/accounts";
 import { Badge, Busy, EmptyState, Trouble, type Notify } from "@/components/console/primitives";
 import { ConsoleSelect } from "@/components/console/select";
 import { Button } from "@/components/motion/button/base";
@@ -240,7 +241,8 @@ function CleanupAll({ label, busy, cleaning, onRun }: {
   );
 }
 
-function AcpThreads({ threads, busy, operation, notify, onRun }: {
+function AcpThreads({ threads, busy, operation, notify, onRun, names }: {
+  names: Map<string, string>;
   threads: AcpRemoteThread[]; busy: boolean; operation?: ThreadAction; notify: Notify; onRun: (action: ThreadAction) => void;
 }) {
   const cleaningIdle = operation?.kind === "cleanup" && !operation.all;
@@ -268,7 +270,7 @@ function AcpThreads({ threads, busy, operation, notify, onRun }: {
             return (
               <li className="acp-thread-row" key={thread.session_id}>
                 <div className="acp-thread-name">
-                  <h3>{name}</h3>
+                  <h3>{name} {names.size > 1 && <Badge>{names.get(thread.account_id) ?? "未知账号"}</Badge>}</h3>
                   <Button variant="ghost" size="sm" className="acp-session-id" title={thread.session_id}
                     aria-label={"复制会话 ID " + thread.session_id}
                     onClick={() => void copyText(thread.session_id, "已复制会话 ID", notify)}>
@@ -316,7 +318,8 @@ function AcpCapabilities() {
   );
 }
 
-export function AcpPage({ api, notify }: { api: ConsoleApi; notify: Notify }) {
+export function AcpPage({ api, notify, accounts }: { api: ConsoleApi; notify: Notify; accounts: Accounts }) {
+  const service = accounts.data?.find((row) => row.is_service);
   const resource = useResource(api.getAcpStatus);
   const { data, loading, error, refresh, update } = resource;
   const [operation, setOperation] = useState<ThreadAction>();
@@ -355,7 +358,7 @@ export function AcpPage({ api, notify }: { api: ConsoleApi; notify: Notify }) {
       <header className="page-heading acp-heading">
         <div>
           <h1>ACP 接入</h1>
-          <p>通过 Agent Client Protocol v1 将 Muse 接入 Zed、Codeg、JetBrains 或 Neovim。</p>
+          {service && <p>新建远程线程使用 {accountName(service)}</p>}
         </div>
         <div className="page-actions">
           <Button variant="outline" size="sm" className="action-button" disabled={busy} aria-busy={loading}
@@ -372,6 +375,7 @@ export function AcpPage({ api, notify }: { api: ConsoleApi; notify: Notify }) {
         {data && <AcpSnapshot status={data} />}
         <AcpConfig status={data} notify={notify} />
         {data && <AcpThreads threads={data.active_remote_threads} busy={manageDisabled} operation={operation}
+          names={new Map(accounts.data?.map((row) => [row.id, accountName(row)]))}
           notify={notify} onRun={(action) => void run(action)} />}
         <AcpCapabilities />
       </div>

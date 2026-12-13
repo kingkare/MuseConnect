@@ -5,7 +5,7 @@ import { Button } from "@/components/motion/button/base";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { Badge, Busy, EmptyState, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
 import type { Resource } from "@/hooks/use-resource";
-import { ApiError, errorText, SERVICE_ACCOUNT, type ConsoleApi } from "@/lib/api";
+import { ApiError, errorText, type ConsoleApi } from "@/lib/api";
 import type { ActivityEvent, ApprovalChoice, ApprovalRequest } from "@/lib/contracts";
 import { stampLabel } from "@/lib/presentation";
 
@@ -44,8 +44,7 @@ export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, eve
   const [processing, setProcessing] = useState<Record<string, string>>({});
   const [togglingYolo, setTogglingYolo] = useState(false);
   const locked = useRef(new Set<string>());
-  const service = api.accountId === SERVICE_ACCOUNT;
-  const yoloEnabled = service && yoloMode;
+  const yoloEnabled = yoloMode;
   const automated = events.filter((event) => event.kind === "approval" && event.metadata?.code?.startsWith("YOLO_")).slice(0, 20);
   const entries = approvals.data ?? [];
   const pending = entries.filter(({ status }) => status === "pending").length;
@@ -85,11 +84,11 @@ export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, eve
     const next = !yoloEnabled;
     setTogglingYolo(true);
     try {
-      const saved = await api.updateSettings({ muse: { yolo_mode: next } });
-      onModeChange(saved.settings.muse.yolo_mode);
+      await api.accountAction(api.accountId, "yolo", { enabled: next });
+      onModeChange(next);
       notify({
         title: next ? "YOLO 自动审批已开启" : "YOLO 自动审批已关闭",
-        description: next ? "服务账号的审批请求将全部自动放行。" : "后续审批请求将恢复人工确认。",
+        description: next ? "当前账号的全部审批请求将自动放行。" : "当前账号已恢复人工审批。",
         status: "success",
       });
       setFilter("all");
@@ -104,10 +103,10 @@ export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, eve
     <div className="page approvals-page">
       <PageHeading title="审批管理">
         {yoloEnabled && <Badge tone="warning">YOLO 已开启</Badge>}
-        {service && <Button variant={yoloEnabled ? "primary" : "outline"} size="sm" className="action-button"
+        <Button variant={yoloEnabled ? "primary" : "outline"} size="sm" className="action-button"
           onClick={() => void toggleYolo()} disabled={togglingYolo} aria-pressed={yoloEnabled}>
           <Zap size={15} aria-hidden="true" />{yoloEnabled ? "关闭 YOLO" : "开启 YOLO"}
-        </Button>}
+        </Button>
         {yoloEnabled ? <Button variant="outline" size="sm" className="action-button" onClick={showLogs}>
           <Activity size={15} />查看日志
         </Button> : <Button variant="outline" size="sm" className="action-button" onClick={() => void approvals.refresh()} disabled={approvals.loading}>

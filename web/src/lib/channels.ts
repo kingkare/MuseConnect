@@ -2,8 +2,8 @@ import { Bot, Gamepad2, MessagesSquare, Plane, Send, Workflow, type LucideIcon }
 import type { ChannelStatus, ImChannel } from "./contracts";
 
 export const imPlatforms = {
-  qq: { label: "QQ · OneBot v11", tag: "OneBot", protocol: "NapCat / Lagrange", icon: MessagesSquare },
-  qq_bot: { label: "官方 QQ Bot", tag: "QQ Bot", protocol: "OpenAPI v2 · WS / Webhook", icon: Bot },
+  qq: { label: "QQ OneBot v11", tag: "OneBot", protocol: "NapCat / Lagrange", icon: MessagesSquare },
+  qq_bot: { label: "官方 QQ Bot", tag: "QQ Bot", protocol: "OpenAPI v2（WS / Webhook）", icon: Bot },
   telegram: { label: "Telegram", tag: "Telegram", protocol: "Bot API 长轮询", icon: Send },
   feishu: { label: "飞书 / Lark", tag: "飞书", protocol: "长连接 / Webhook", icon: Plane },
   dingtalk: { label: "钉钉", tag: "钉钉", protocol: "Stream 长连接", icon: Workflow },

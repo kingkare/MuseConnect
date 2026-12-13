@@ -1,5 +1,17 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+@import "@radix-ui/colors/sage.css";
+@import "@radix-ui/colors/sage-dark.css";
+@import "@radix-ui/colors/teal.css";
+@import "@radix-ui/colors/teal-dark.css";
+@import "@radix-ui/colors/jade.css";
+@import "@radix-ui/colors/jade-dark.css";
+@import "@radix-ui/colors/amber.css";
+@import "@radix-ui/colors/amber-dark.css";
+@import "@radix-ui/colors/tomato.css";
+@import "@radix-ui/colors/tomato-dark.css";
+@import "@radix-ui/colors/black-alpha.css";
+@import "@radix-ui/colors/white-alpha.css";
 @import "./styles/console.css";
 @import "./styles/chat.css";
 
@@ -77,30 +89,30 @@
 
 :root {
   color-scheme: light;
-  --background: #f4f7f6;
-  --sidebar: #edf2f0;
-  --card: #ffffff;
-  --foreground: #142623;
-  --muted: #e9f1ef;
-  --muted-foreground: #50645e;
-  --primary: #17645b;
-  --primary-foreground: #f4fffa;
-  --border: #d8e3df;
-  --border-strong: #b8cbc4;
-  --ring: #147a6d;
-  --success: #177452;
-  --warning: #8a5815;
-  --destructive: #ab372d;
-  --neon: #81e5b6;
-  --glass-bg: rgb(255 255 255 / 0.82);
-  --glass-border: rgb(29 56 48 / 0.12);
-  --glass-strong-bg: rgb(255 255 255 / 0.94);
-  --glass-thin-bg: rgb(255 255 255 / 0.62);
-  --selected: #dcece7;
-  --success-tint: #e7f3eb;
-  --warning-tint: #fbf2e1;
-  --error-tint: #f9ebe7;
-  --panel-shadow: 0 1px 2px rgb(20 50 42 / 0.035), 0 9px 20px -20px rgb(20 50 42 / 0.35);
+  --background: var(--sage-2);
+  --sidebar: var(--sage-3);
+  --card: var(--sage-1);
+  --foreground: var(--sage-12);
+  --muted: var(--sage-3);
+  --muted-foreground: var(--sage-11);
+  --primary: color-mix(in srgb, var(--teal-11) 62%, var(--teal-12));
+  --primary-foreground: var(--teal-1);
+  --border: var(--sage-6);
+  --border-strong: var(--sage-8);
+  --ring: var(--teal-9);
+  --success: color-mix(in srgb, var(--jade-11) 75%, var(--jade-12));
+  --warning: color-mix(in srgb, var(--amber-11) 75%, var(--amber-12));
+  --destructive: color-mix(in srgb, var(--tomato-11) 75%, var(--tomato-12));
+  --neon: var(--jade-8);
+  --glass-bg: var(--white-a10);
+  --glass-border: var(--black-a2);
+  --glass-strong-bg: var(--white-a12);
+  --glass-thin-bg: var(--white-a8);
+  --selected: var(--teal-3);
+  --success-tint: var(--jade-3);
+  --warning-tint: var(--amber-3);
+  --error-tint: var(--tomato-3);
+  --panel-shadow: none;
   color: var(--foreground);
   background: var(--background);
   font-family: var(--font-sans);
@@ -111,30 +123,14 @@
 
 .dark {
   color-scheme: dark;
-  --background: #131a18;
-  --sidebar: #161f1c;
-  --card: #1b2521;
-  --foreground: #edf5ef;
-  --muted: #273731;
-  --muted-foreground: #acbeb5;
-  --primary: #8ed3ba;
-  --primary-foreground: #102b23;
-  --border: #32443c;
-  --border-strong: #486054;
-  --ring: #80c9b0;
-  --success: #8cd8b1;
-  --warning: #f1c879;
-  --destructive: #ffa396;
-  --neon: #a3edc5;
-  --glass-bg: rgb(28 39 34 / 0.9);
-  --glass-border: rgb(228 247 235 / 0.16);
-  --glass-strong-bg: rgb(31 43 37 / 0.95);
-  --glass-thin-bg: rgb(23 35 29 / 0.7);
-  --selected: #29463c;
-  --success-tint: #213d30;
-  --warning-tint: #382b18;
-  --error-tint: #3b2823;
-  --panel-shadow: 0 1px 2px rgb(0 0 0 / 0.12);
+  --background: var(--sage-1);
+  --sidebar: var(--sage-2);
+  --card: var(--sage-2);
+  --muted: var(--sage-4);
+  --glass-bg: var(--black-a10);
+  --glass-border: var(--white-a3);
+  --glass-strong-bg: var(--black-a11);
+  --glass-thin-bg: var(--black-a8);
 }
 
 body { margin: 0; min-width: 320px; font-size: 14px; }

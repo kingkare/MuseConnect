@@ -112,7 +112,7 @@ function Field({ section, field, editor, secretAction }: {
   if (field.kind === "number" && field.unit === "bytes") {
     const bytes = Number(value);
     if (Number.isInteger(bytes) && bytes >= field.min && bytes <= field.max) {
-      hint = [fileSize(bytes), hint].filter(Boolean).join(" · ");
+      hint = [fileSize(bytes), hint].filter(Boolean).join("，");
     }
   }
   const describedBy = [hint ? `${id}-help` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ") || undefined;
@@ -254,7 +254,7 @@ function TtsPanel({ api, editor }: { api: ConsoleApi; editor: Editor }) {
       const summary = [
         ttsProviderLabels[result.provider], result.model, `${result.duration_ms}\u00a0ms`,
         result.size_bytes == null ? "" : fileSize(result.size_bytes).replace(" ", "\u00a0"),
-      ].filter(Boolean).join(" ·\u00a0");
+      ].filter(Boolean).join("，");
       setPreview({ audioUrl, summary });
     } catch (failure) {
       if (currentRevision === revision.current) setPreview({ error: errorText(failure, "试听测试失败，请重试。") });
@@ -265,7 +265,7 @@ function TtsPanel({ api, editor }: { api: ConsoleApi; editor: Editor }) {
 
   const TestIcon = testing ? LoaderCircle : Volume2;
   const audio = preview && "audioUrl" in preview ? preview : undefined;
-  return <SettingsPanel id="settings-tts-title" title="语音合成 · TTS" icon={Volume2}>
+  return <SettingsPanel id="settings-tts-title" title="语音合成（TTS）" icon={Volume2}>
     <Fields section="voice" editor={editor} fields={ttsFieldsFor(provider)} />
     <div className="settings-tts-test" role="group" aria-label="语音合成试听">
       <div className="settings-tts-test-controls">
@@ -286,7 +286,7 @@ function TtsPanel({ api, editor }: { api: ConsoleApi; editor: Editor }) {
           : testing ? "正在生成试听音频" : null}
       </p>
       {preview && "error" in preview && <Trouble>
-        {preview.authFailed && <strong>TTS 鉴权失败 · </strong>}{preview.error}
+        {preview.authFailed && <strong>TTS 鉴权失败：</strong>}{preview.error}
       </Trouble>}
       {audio && <audio controls preload="metadata" src={audio.audioUrl} aria-label="试听音频"
         onError={() => setPreview({ error: "试听音频加载失败，请重新试听。" })} />}
@@ -364,7 +364,7 @@ function SettingsReview({ changes, editor, discard }: {
         <Dialog.Title>{confirm ? "撤销所有未保存的修改？" : `待保存的修改（${changes.length}）`}</Dialog.Title>
         <ul>
           {changes.map(({ section, field, before, after }) => {
-            const label = `${settingsSectionLabel(section)} · ${field.label}`;
+            const label = `${settingsSectionLabel(section)}：${field.label}`;
             return <li key={fieldId(section, field.key)}>
               <div>
                 <strong><span>{settingsSectionLabel(section)}</span>{field.label}</strong>
@@ -577,7 +577,7 @@ export function SettingsPage({ api, notify, channels, onUpdated, onDirtyChange }
       </TabsContent>
       <TabsContent value="voice" className="settings-tab-panel">
         {tab === "voice" && <div className="settings-section-grid">
-          <SettingsPanel id="settings-stt-title" title="语音识别 · STT" icon={Mic}><Fields section="voice" editor={editor} fields={sttFields} /></SettingsPanel>
+          <SettingsPanel id="settings-stt-title" title="语音识别（STT）" icon={Mic}><Fields section="voice" editor={editor} fields={sttFields} /></SettingsPanel>
           <TtsPanel api={api} editor={editor} />
         </div>}
       </TabsContent>

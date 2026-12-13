@@ -60,7 +60,7 @@ function ApiStatus({ status }: { status: CompatStatus }) {
         <dd>
           <span className="info-kpi-value">{stats.requests_total}</span>
           <p className="info-kpi-detail info-counts"><span>进行中 {stats.active_requests}</span><span>错误 {stats.errors_total}</span></p>
-          <p className="info-kpi-detail info-counts"><span>限流 {stats.rate_limited_total}</span><span>重试 {stats.retried_total}</span></p>
+          <p className="info-kpi-detail info-counts"><span>全局限流 {stats.rate_limited_total}</span><span>重试 {stats.retried_total}</span></p>
         </dd>
       </div>
       <div className="info-kpi api-file-kpi">
@@ -102,7 +102,7 @@ $env:ANTHROPIC_SMALL_FAST_MODEL = "muse-ephemeral"
 claude` },
     ],
     openai: [
-      { label: "Python · OpenAI SDK", value: `from openai import OpenAI
+      { label: "OpenAI Python SDK", value: `from openai import OpenAI
 
 client = OpenAI(base_url="${openai}", api_key="${keyPlaceholder}")
 response = client.chat.completions.create(
@@ -130,7 +130,7 @@ print(response.choices[0].message.content)` },
   }'` },
     ],
     files: [
-      { label: "上传文件 · 取得 id", value: `curl "${openai}/files" \\
+      { label: "上传文件并获取 ID", value: `curl "${openai}/files" \\
   -H 'Authorization: Bearer ${keyPlaceholder}' \\
   -F file=@prompt.md -F purpose=user_data` },
       { label: "在消息中引用", value: `# 将 file-xxxx 替换为上传返回的 id
@@ -155,7 +155,7 @@ curl "${chat}" \\
   }'` },
     ],
     multipart: [
-      { label: "Chat Completions · multipart/form-data", value: `# tools.json 保存工具定义数组，格式见「工具调用」示例。
+      { label: "Chat Completions（multipart/form-data）", value: `# tools.json 保存工具定义数组，格式见「工具调用」示例。
 curl "${chat}" \\
   -H 'Authorization: Bearer ${keyPlaceholder}' \\
   -F 'request={"model":"muse-side"}' \\
@@ -176,7 +176,7 @@ curl -i "${chat}" \\
   }'` },
     ],
     tools: [
-      { label: "指定工具 · 关闭并行调用", value: `curl "${chat}" \\
+      { label: "指定工具并关闭并行调用", value: `curl "${chat}" \\
   -H 'Authorization: Bearer ${keyPlaceholder}' \\
   -H 'Content-Type: application/json' \\
   -d '{
@@ -230,7 +230,7 @@ curl -i "${chat}" \\
 function ApiModels({ models }: { models: CompatStatus["models"] }) {
   return <section className="panel api-panel api-models" aria-labelledby="api-models-title">
     <div className="section-heading"><Braces size={19} aria-hidden="true" /><h2 id="api-models-title">模型与会话模式</h2></div>
-    <p className="api-supporting">旁支对话按客户端会话隔离并复用；主对话与 IM、网页共享。</p>
+    <p className="api-supporting">旁支对话按客户端会话隔离；主对话与同一账号的 IM 和网页共享。</p>
     {models.length ? <table className="api-model-table" aria-labelledby="api-models-title">
       <thead><tr><th scope="col">模型 ID</th><th scope="col">模式</th><th scope="col">说明</th></tr></thead>
       <tbody>
@@ -345,7 +345,7 @@ function ApiSessions({ sessions, busy, operation, notify, onRun }: {
   </section>;
 }
 
-export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: Notify; go: (page: "settings") => void }) {
+export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: Notify; go: (page: "settings" | "cookie") => void }) {
   const { data, error, loading, refresh, update } = useResource(api.compatStatus);
   const { data: settings, refresh: refreshSettings } = useResource(api.getSettings);
   const [operation, setOperation] = useState<SessionAction>();
@@ -377,8 +377,11 @@ export function ApiAccessPage({ api, notify, go }: { api: ConsoleApi; notify: No
 
   return <div className="page api-access-page">
     <header className="page-heading api-access-heading">
-      <div><h1>API 接入</h1><p>通过 OpenAI 或 Anthropic 兼容接口，将 Muse 接入 Claude Code 等客户端。</p></div>
+      <h1>API 接入</h1>
       <div className="page-actions">
+        <Button variant="outline" size="sm" className="action-button" onClick={() => go("cookie")}>
+          <Waypoints size={15} />账号管理
+        </Button>
         <Button variant="outline" size="sm" className="action-button" disabled={busy} aria-busy={loading}
           onClick={() => { void refresh(); void refreshSettings(); }}>
           <RefreshCw size={15} className={loading ? "motion-safe:animate-spin" : ""} aria-hidden="true" />刷新状态

@@ -47,7 +47,7 @@ function diagnostics(event: ActivityEvent) {
     typeof yolo === "boolean" && !event.title.includes("YOLO") && (yolo ? "YOLO 开启" : "YOLO 关闭"),
     meta.failures ? `${event.level === "success" ? "此前失败" : "连续失败"} ${meta.failures} 次` : "",
     meta.retry_sec ? `${meta.retry_sec} 秒后可重试` : "",
-    typeof meta.sent_count === "number" && `已发送 ${meta.sent_count} · 失败 ${meta.failed_count ?? 0}`,
+    typeof meta.sent_count === "number" && `已发送 ${meta.sent_count}，失败 ${meta.failed_count ?? 0}`,
   ].filter(Boolean);
 }
 

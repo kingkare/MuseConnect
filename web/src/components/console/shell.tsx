@@ -68,9 +68,11 @@ export function usePage(confirmLeave: () => boolean) {
     page,
     go: (next: Page) => {
       const target = pages.find(({ id }) => id === next);
-      if (!target || next === page || !confirmLeave()) return;
+      if (next === page) return true;
+      if (!target || !confirmLeave()) return false;
       history.pushState({ consoleIndex: ++position.current }, "", target.path);
       setPage(next);
+      return true;
     },
   };
 }

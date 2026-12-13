@@ -12,3 +12,5 @@ MuseConnect vendors the public [beUI registry](https://beui.dev/r/registry.json)
 The MuseConnect integrations add selection-only mode to AI Sidebar, attachment-only submission to Prompt Input, and server-defined actions, metadata and an expired state to Approval Card. When refreshing any of these components, preserve these integration points and the matching app usage. The beUI theme uses the semantic color variables in `src/index.css`.
 
 The mobile drawers use [shadcn/ui Sheet](https://ui.shadcn.com/docs/components/sheet), with the local `cn` alias and a localized close label. beUI, shadcn/ui and Manrope license notices are served from [public/licenses/](./public/licenses/).
+
+The light and dark semantic tokens use [Radix Colors](https://www.radix-ui.com/colors). Its [MIT license](./public/licenses/radix-colors.txt) ships with the console.

@@ -26,7 +26,7 @@ export function cookieStatus(gateway: GatewayStatus | undefined) {
   if (/401|unauthorized|invalid.{0,16}cookie|鉴权失败|认证失败/i.test(gateway.last_error ?? "")) {
     return { label: "验证失败", tone: "error" } as const;
   }
-  return { label: "已配置 · 待验证", tone: "warning" } as const;
+  return { label: "已配置，待验证", tone: "warning" } as const;
 }
 
 export function fileSize(bytes: number) {

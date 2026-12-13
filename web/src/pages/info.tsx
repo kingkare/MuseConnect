@@ -366,7 +366,7 @@ function MessageContext({ hit, api, match, openChat }: {
         const matched = item === rows[index];
         return <li key={item.seq} aria-current={matched || undefined} ref={matched ? target : undefined}>
           <div className="info-record-head">
-            <strong>{speaker(item.role)}{item.is_commentary && " · 过程"}</strong>
+            <strong>{speaker(item.role)}{item.is_commentary && "（过程）"}</strong>
             <InfoTime value={item.created_at} />
           </div>
           {item.text && <p>{matched && keyword
@@ -392,7 +392,7 @@ function SearchMatches({ hits, query, api, openChat, more, loading, onMore }: {
   return (
     <>
       <div className="info-toolbar info-search-summary">
-        <p role="status">“{query}” <span aria-hidden="true">·</span> 已显示 <b>{hits.length}</b> 条</p>
+        <p role="status">“{query}”，已显示 <b>{hits.length}</b> 条</p>
       </div>
       <ul className="info-list info-search-results">
         {hits.map((hit, index) => {

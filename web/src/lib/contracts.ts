@@ -34,6 +34,10 @@ export interface MuseQuota {
 
 export interface MuseAccount {
   id: string;
+  is_service: boolean;
+  yolo_mode: boolean;
+  expired: boolean;
+  connected: boolean | null;
   label: string;
   vm_id: string;
   identity: string;
@@ -41,7 +45,35 @@ export interface MuseAccount {
   cookie_present: boolean;
   last_checked_at: string | null;
   quota: MuseQuota | null;
+  quota_history: MuseQuota[];
   quota_error: string;
+}
+
+export interface AccountRouting {
+  revision: string;
+  service: string;
+  channels: Partial<Record<ImChannel, string>>;
+  keys: { id: string; position: number; account: string | null }[];
+}
+
+export interface RoutingChange {
+  revision: string;
+  service?: string;
+  channels?: Partial<Record<ImChannel, string | null>>;
+  keys?: Record<string, string | null>;
+}
+
+export interface LoginOptions {
+  mode: "chrome" | "edge" | "docker" | "mock" | "off";
+  error: string;
+}
+
+export interface LoginProgress {
+  phase: "opening" | "waiting" | "checking" | "ready" | "failed" | "cancelled";
+  remaining: number;
+  error: string;
+  identity?: string;
+  vm_id?: string;
 }
 
 export interface ChannelStatus {
@@ -323,6 +355,7 @@ export interface PushPollNowResponse {
 }
 
 export interface AcpRemoteThread {
+  account_id: string;
   session_id: string;
   title: string;
   created_at: string;

@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, LoaderCircle, UserRound, UsersRound } from "lucide-react";
+import { Check, ChevronDown, CircleAlert, LoaderCircle, UserRound, UsersRound } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { Button } from "@/components/motion/button/base";
 import { useResource } from "@/hooks/use-resource";
-import { errorText, SERVICE_ACCOUNT, type ConsoleApi } from "@/lib/api";
+import { errorText, PRIMARY_ACCOUNT, type ConsoleApi } from "@/lib/api";
 import type { MuseAccount } from "@/lib/contracts";
 import type { Notify } from "./primitives";
 
 export function accountName(account: MuseAccount) {
-  return account.label || account.identity || (account.id === SERVICE_ACCOUNT ? "服务账号" : account.vm_id);
+  return account.label || account.identity || (account.id === PRIMARY_ACCOUNT ? "初始账号" : account.vm_id);
 }
 
 const REFRESH_INTERVAL = 5 * 60_000;
@@ -27,7 +27,7 @@ export function remaining(account: MuseAccount) {
 }
 
 export function useAccounts(
-  api: ConsoleApi, notify: Notify, select: (id: string) => void, canLeave: () => boolean, preview: boolean,
+  api: ConsoleApi, notify: Notify, select: (id: string) => void, canLeave: () => boolean, page: string,
 ) {
   const resource = useResource(api.accounts);
   const { update, refresh } = resource;
@@ -45,7 +45,10 @@ export function useAccounts(
     try {
       const result = await api.accountAction(id, "quota");
       const item = result.accounts.find((row) => row.id === id);
-      if (item) update((old) => old?.map((row) => row.id === id ? item : row));
+      if (item) update((old) => old?.map((row) => row.id === id ? {
+        ...row, quota: item.quota, quota_history: item.quota_history, quota_error: item.quota_error,
+        expired: item.expired, authenticated: item.authenticated, connected: item.connected,
+      } : row));
     } catch (failure) {
       const message = errorText(failure, "读取额度失败。");
       update((old) => old?.map((row) => row.id === id ? { ...row, quota_error: message } : row));
@@ -57,16 +60,28 @@ export function useAccounts(
   }, [api, notify, update]);
 
   useEffect(() => {
-    if (!preview || !current?.cookie_present || current.authenticated === false) return;
     const check = () => {
-      const checked = current.quota ? Date.parse(current.quota.checked_at) : 0;
-      const last = Math.max(checked, attempted.current.get(current.id) ?? 0);
-      if (!document.hidden && Date.now() - last >= REFRESH_INTERVAL) void quota(current.id, true);
+      if (!document.hidden) void refresh();
     };
-    check();
-    const timer = window.setInterval(check, 60_000);
-    return () => window.clearInterval(timer);
-  }, [current, preview, quota]);
+    const timer = window.setInterval(check, 30_000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    if (document.hidden || refreshing.size || (page !== "cookie" && page !== "overview")) return;
+    // Refresh one account at a time. Only the account list previews dormant profiles.
+    const next = resource.data?.find((row) => {
+      if (page !== "cookie" && row.id !== api.accountId) return false;
+      if (!row.cookie_present || row.expired) return false;
+      const checked = row.quota ? Date.parse(row.quota.checked_at) : 0;
+      return Date.now() - Math.max(checked, attempted.current.get(row.id) ?? 0) >= REFRESH_INTERVAL;
+    });
+    if (next) void quota(next.id, true);
+  }, [api.accountId, resource.data, refreshing, page, quota]);
 
   async function switchTo(account: MuseAccount) {
     if (switching || account.id === api.accountId || !canLeave()) return;
@@ -87,13 +102,14 @@ export function useAccounts(
 
 export type Accounts = ReturnType<typeof useAccounts>;
 
-export function AccountMenu({ accounts, manage }: { accounts: Accounts; manage: () => void }) {
+export function AccountMenu({ accounts, manage }: { accounts: Accounts; manage: (loginId?: string) => void }) {
   const { current, data, switching } = accounts;
   const name = current ? accountName(current) : "选择账号";
   return <DropdownMenu.Root onOpenChange={(open) => { if (open) void accounts.refresh(); }}>
     <DropdownMenu.Trigger asChild>
       <Button variant="outline" size="sm" className="account-trigger" aria-label={`切换 Muse 账号，当前：${name}`} disabled={!!switching}>
-        {switching ? <LoaderCircle size={16} className="motion-safe:animate-spin" /> : <UserRound size={16} />}
+        {switching ? <LoaderCircle size={16} className="motion-safe:animate-spin" />
+          : data?.some((item) => item.expired) ? <CircleAlert size={16} className="account-expired" aria-label="有账号登录失效" /> : <UserRound size={16} />}
         <span>{name}</span>
         {current && !quotaStale(current) && <b title="本周剩余额度">{remaining(current)}</b>}
         <ChevronDown size={14} />
@@ -102,15 +118,15 @@ export function AccountMenu({ accounts, manage }: { accounts: Accounts; manage: 
     <DropdownMenu.Portal>
       <DropdownMenu.Content className="menu-surface account-menu" align="end" sideOffset={8} collisionPadding={10}>
         <DropdownMenu.Label>切换 Muse 账号</DropdownMenu.Label>
-        {data?.map((item) => <DropdownMenu.Item key={item.id} onSelect={() => item.cookie_present ? void accounts.switchTo(item) : manage()}
+        {data?.map((item) => <DropdownMenu.Item key={item.id} onSelect={() => item.cookie_present && !item.expired ? void accounts.switchTo(item) : manage(item.id)}
           data-selected={current?.id === item.id}>
           <span className="account-mark">{current?.id === item.id && <Check size={15} />}</span>
           <span className="account-name">{accountName(item)}</span>
-          <span className="account-hint">{!item.cookie_present ? "去登录" : item.authenticated === false ? "待验证"
-            : item.quota ? `${quotaStale(item) ? "上次" : "余"} ${remaining(item)}` : item.id === SERVICE_ACCOUNT ? "服务" : ""}</span>
+          <span className="account-hint">{!item.cookie_present ? "去登录" : item.expired ? "重新登录" : item.authenticated === false ? "待验证"
+            : item.quota ? `${quotaStale(item) ? "上次" : "余"} ${remaining(item)}` : item.is_service ? "服务" : ""}</span>
         </DropdownMenu.Item>)}
         <DropdownMenu.Separator />
-        <DropdownMenu.Item onSelect={manage}><UsersRound size={16} />管理账号</DropdownMenu.Item>
+        <DropdownMenu.Item onSelect={() => manage()}><UsersRound size={16} />管理账号</DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>;

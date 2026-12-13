@@ -79,11 +79,11 @@ function targetKey({ channel, scope, chat_id, thread_id }: Omit<Target, "label">
 }
 
 function targetScope(target: Target) {
-  return `${channelLabel(target.channel)} · ${target.scope === "group" ? "群聊" : "私聊"}`;
+  return `${channelLabel(target.channel)} ${target.scope === "group" ? "群聊" : "私聊"}`;
 }
 
 function targetName(target: Target) {
-  return target.label || `${targetScope(target)} ${target.chat_id}${target.thread_id ? ` · 话题 ${target.thread_id}` : ""}`;
+  return target.label || `${targetScope(target)} ${target.chat_id}${target.thread_id ? `，话题 ${target.thread_id}` : ""}`;
 }
 
 function policyPatch(saved: Policy, edits: PolicyPatch): PolicyPatch {
@@ -394,7 +394,7 @@ function DeliveryResults({ result }: { result: PushSendResponse }) {
   return <div className="push-deliveries">
     <div className="push-delivery-summary" role="status">
       <h3 id="push-delivery-title">送达结果</h3>
-      <span>成功 {result.sent_count} 条 · 失败 {result.failed_count} 条</span>
+      <span>成功 {result.sent_count} 条，失败 {result.failed_count} 条</span>
     </div>
     <ul className="push-records" aria-labelledby="push-delivery-title">
       {result.deliveries.map((delivery) => (
@@ -437,7 +437,7 @@ function SendPanel({ api, notify }: { api: ConsoleApi; notify: Notify }) {
       if (complete) setText("");
       notify({
         title: complete ? "通知已发送" : response.sent_count ? "部分通知发送失败" : "通知发送失败",
-        description: `成功 ${response.sent_count} 条 · 失败 ${response.failed_count} 条`,
+        description: `成功 ${response.sent_count} 条，失败 ${response.failed_count} 条`,
         status: complete ? "success" : "error",
       });
     } catch (failure) {
@@ -527,7 +527,7 @@ export function PushPage({ api, notify, onUpdated }: { api: ConsoleApi; notify: 
       const result = await api.pollPushNow();
       notify({
         title: result.ok ? "检测完成" : "检测失败",
-        description: result.ok ? `本次转发 ${result.forwarded} 条 · 监听 ${result.watched_sessions} 个会话`
+        description: result.ok ? `本次转发 ${result.forwarded} 条，监听 ${result.watched_sessions} 个会话`
           : result.error || "请稍后重试。",
         status: result.ok ? "success" : "error",
       });

@@ -5,11 +5,11 @@ import { AnimatedToastStack, useAnimatedToastStack } from "@/components/motion/a
 import { Button } from "@/components/motion/button/base";
 import { Busy, GateCard, Trouble } from "@/components/console/primitives";
 import { Shell, usePage } from "@/components/console/shell";
-import { AccountMenu, useAccounts } from "@/components/console/accounts";
+import { accountName, AccountMenu, useAccounts } from "@/components/console/accounts";
 import { sessionKey, useLiveActivity } from "@/hooks/use-live-activity";
 import { useResource } from "@/hooks/use-resource";
 import { useTheme } from "@/hooks/use-theme";
-import { ACCOUNT_KEY, ApiError, createApi, errorText, health, SERVICE_ACCOUNT, TOKEN_KEY, verify } from "@/lib/api";
+import { ACCOUNT_KEY, ApiError, createApi, errorText, health, PRIMARY_ACCOUNT, TOKEN_KEY, verify } from "@/lib/api";
 import { isImChannel } from "@/lib/channels";
 import type { ActivityEvent, ApprovalRequest, Health } from "@/lib/contracts";
 import type { HistorySearch } from "@/pages/info";
@@ -53,8 +53,24 @@ function Console({
   const { page, go } = usePage(confirmLeave);
   const yoloMode = status.data?.yolo_mode;
   const approvals = useResource(api.approvals, page === "approvals" && !!status.data && !yoloMode);
-  const accounts = useAccounts(api, notify, selectAccount, confirmLeave, page === "cookie" || page === "overview");
-  const missingAccount = accountId !== SERVICE_ACCOUNT && !!accounts.data && !accounts.current;
+  const accounts = useAccounts(api, notify, selectAccount, confirmLeave, page);
+  const [loginId, setLoginId] = useState<string>();
+  const manage = useRef<(id?: string) => void>(() => {});
+  manage.current = (id) => { if (go("cookie")) setLoginId(id); };
+  const alerted = useRef(new Set<string>());
+  useEffect(() => {
+    if (!accounts.data) return;
+    const expired = accounts.data.filter((item) => item.expired);
+    for (const item of expired) {
+      if (alerted.current.has(item.id)) continue;
+      notify({
+        status: "error", title: `${accountName(item)} 登录失效`, duration: 12_000,
+        action: { label: "重新登录", onClick: (toast) => { dismissToast(toast.id); manage.current(item.id); } },
+      });
+    }
+    alerted.current = new Set(expired.map((item) => item.id));
+  }, [accounts.data, notify, dismissToast]);
+  const missingAccount = accountId !== PRIMARY_ACCOUNT && !!accounts.data && !accounts.current;
   const refreshAccounts = accounts.refresh;
   useEffect(() => {
     if (missingAccount) drafts.delete(accountId);
@@ -130,12 +146,12 @@ function Console({
 
   if (missingAccount) return <GateCard>
     <Trouble>上次使用的 Muse 账号已移除，请重新选择。</Trouble>
-    <Button onClick={() => { go("cookie"); selectAccount(SERVICE_ACCOUNT); }}>进入账号管理</Button>
+    <Button onClick={() => { go("cookie"); selectAccount(PRIMARY_ACCOUNT); }}>进入账号管理</Button>
   </GateCard>;
 
   return <>
     <Shell page={page} go={go} pending={pending} connectedChannels={connectedChannels} stream={live.state}
-      accountMenu={<AccountMenu accounts={accounts} manage={() => go("cookie")} />}
+      accountMenu={<AccountMenu accounts={accounts} manage={manage.current} />}
       version={healthInfo.version} hasUpdate={!!updateCheck.data?.has_update && !updateCheck.data.error} {...appearance}
       onLogout={healthInfo.auth_required ? () => { if (confirmLeave()) onLogout(); } : undefined}>
       {page === "overview" && <OverviewPage status={status} api={api} notify={notify} go={go} accounts={accounts} />}
@@ -146,9 +162,11 @@ function Console({
             setChatKey(sessionKey(id));
             go("chat");
           }} />}
-        {page === "acp" && <AcpPage api={api} notify={notify} />}
+        {page === "acp" && <AcpPage api={api} notify={notify} accounts={accounts} />}
         {page === "api-access" && <ApiAccessPage api={api} notify={notify} go={go} />}
         {page === "cookie" && <CookiePage accounts={accounts} api={api} notify={notify} mock={healthInfo.mock_mode}
+          loginId={loginId} onLoginOpened={() => setLoginId(undefined)}
+          openChat={() => go("chat")}
           onRemoved={(id) => drafts.delete(id)}
           onUpdated={() => { void refreshStatus(); void refreshApprovals(); }} />}
         {page === "proxy" && <ProxyPage api={api} notify={notify} onUpdated={() => void refreshStatus()} />}
@@ -156,6 +174,7 @@ function Console({
         {page === "settings" && <SettingsPage api={api} notify={notify} channels={status.data?.channels} onDirtyChange={onDirtyChange}
           onUpdated={({ channel_statuses, reloaded_sections }) => {
             status.update((current) => current && { ...current, channels: channel_statuses });
+            if (reloaded_sections.includes("muse")) void refreshAccounts();
             void refreshStatus();
             if (reloaded_sections.includes("update")) {
               updateCheck.update(() => undefined);
@@ -170,6 +189,7 @@ function Console({
           yoloMode={!!yoloMode} events={live.events} readFailures={status.data.approval_read_failures ?? 0}
           showLogs={() => go("activity")} onModeChange={(enabled) => {
             status.update((current) => current && { ...current, yolo_mode: enabled });
+            void refreshAccounts();
           }}
           onDecided={(saved) => {
             if (saved.status !== "pending") setDecisions((current) => new Map(current).set(saved.approval_id, saved));
@@ -243,7 +263,7 @@ function SignIn({ onSignIn, initialError }: { onSignIn: (token: string) => void;
 export function App() {
   const appearance = useTheme();
   const drafts = useRef<AccountDrafts>(new Map());
-  const [accountId, setAccountId] = useState(() => sessionStorage.getItem(ACCOUNT_KEY) || SERVICE_ACCOUNT);
+  const [accountId, setAccountId] = useState(() => sessionStorage.getItem(ACCOUNT_KEY) || PRIMARY_ACCOUNT);
   const selectAccount = useCallback((id: string) => {
     sessionStorage.setItem(ACCOUNT_KEY, id);
     setAccountId(id);
@@ -294,7 +314,7 @@ export function App() {
   const logout = useCallback(() => {
     drafts.current.clear();
     sessionStorage.removeItem(ACCOUNT_KEY);
-    setAccountId(SERVICE_ACCOUNT);
+    setAccountId(PRIMARY_ACCOUNT);
     localStorage.removeItem(TOKEN_KEY);
     setSignInError("");
     setToken(null);
@@ -302,7 +322,7 @@ export function App() {
   const expire = useCallback(() => {
     drafts.current.clear();
     sessionStorage.removeItem(ACCOUNT_KEY);
-    setAccountId(SERVICE_ACCOUNT);
+    setAccountId(PRIMARY_ACCOUNT);
     localStorage.removeItem(TOKEN_KEY);
     setSignInError("管理员 Token 已失效，请重新登录。");
     setToken(null);

@@ -1,6 +1,6 @@
 import type {
   AboutInfo, AcpCleanupResponse, AcpStatusResponse, ActivityEvent, ApprovalRequest, ChatSendResponse, CompatCleanupResponse, CompatStatus,
-  GatewayStatus, Health, InfoOverview, MuseAccount, MuseActivityInfo,
+  AccountRouting, GatewayStatus, Health, InfoOverview, LoginOptions, LoginProgress, MuseAccount, MuseActivityInfo, RoutingChange,
   MuseConnectorInfo, MuseFileInfo, MuseGoalInfo, MuseMailInfo, MuseMessage,
   MuseSearchHit, MuseSession, MuseTaskInfo, ProactivePushConfig, ProxyConfigView, ProxyTestResponse, ProxyUpdateRequest,
   PushConfigResponse, PushPollNowResponse, PushSendRequest, PushSendResponse, SessionId, SettingsUpdateResponse,
@@ -10,9 +10,9 @@ import type {
 export const TOKEN_KEY = "muse_connect_admin_token";
 export const ACCOUNT_KEY = "muse_connect_profile";
 export const LOG_LIMIT = 1000;
-export const SERVICE_ACCOUNT = "default";
-export type AccountAction = "verify" | "quota" | "login" | "rename" | "remove";
-type AccountResponse = { id: string; accounts: MuseAccount[] };
+export const PRIMARY_ACCOUNT = "default";
+export type AccountAction = "verify" | "quota" | "login" | "rename" | "remove" | "yolo";
+export type AccountResponse = { id: string; accounts: MuseAccount[] };
 export type ChatAction = "rename" | "pin" | "unpin" | "archive" | "unarchive";
 
 export class ApiError extends Error {
@@ -62,17 +62,23 @@ function withToken(url: URL, token: string) {
   return url.pathname + url.search;
 }
 
-export function createApi(token: string, accountId = SERVICE_ACCOUNT) {
+export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
   function scoped<T>(path: string, options: RequestInit) {
     const headers = new Headers(options.headers);
-    if (accountId !== SERVICE_ACCOUNT) headers.set("X-Muse-Account", accountId);
+    if (accountId !== PRIMARY_ACCOUNT) headers.set("X-Muse-Account", accountId);
     return request<T>(path, token, { ...options, headers });
   }
   const get = <T>(path: string, signal?: AbortSignal) => scoped<T>(path, { signal });
   const post = <T>(path: string, body: object) => scoped<T>(path, json("POST", body));
   const put = <T>(path: string, body: object) => scoped<T>(path, json("PUT", body));
+  function browserLogin<T>(action: string, ticket: string, body: object = {}) {
+    return scoped<T>(`/api/browser-login/${action}`, {
+      ...json("POST", body), keepalive: action === "cancel",
+      headers: { "Content-Type": "application/json", "X-Muse-Login": ticket },
+    });
+  }
   function streamUrl(url: URL) {
-    if (accountId !== SERVICE_ACCOUNT) url.searchParams.set("account", accountId);
+    if (accountId !== PRIMARY_ACCOUNT) url.searchParams.set("account", accountId);
     else url.searchParams.delete("account");
     return withToken(url, token);
   }
@@ -91,6 +97,16 @@ export function createApi(token: string, accountId = SERVICE_ACCOUNT) {
   return {
     accountId,
     accounts: async (signal?: AbortSignal) => (await get<{ accounts: MuseAccount[] }>("/api/accounts", signal)).accounts,
+    getRouting: (signal: AbortSignal) => get<AccountRouting>("/api/account-routing", signal),
+    updateRouting: (body: RoutingChange) => put<AccountRouting>("/api/account-routing", body),
+    loginOptions: (signal: AbortSignal) => get<LoginOptions>("/api/browser-login", signal),
+    startBrowserLogin: (target: string | null) =>
+      post<LoginProgress & { ticket: string }>("/api/browser-login/start", { target }),
+    loginProgress: (ticket: string) => browserLogin<LoginProgress>("status", ticket),
+    verifyBrowserLogin: (ticket: string) => browserLogin<LoginProgress>("verify", ticket),
+    confirmBrowserLogin: (ticket: string, label: string) =>
+      browserLogin<AccountResponse>("confirm", ticket, { label }),
+    cancelBrowserLogin: (ticket: string) => browserLogin("cancel", ticket),
     addAccount: (label: string, cookie: string) => post<AccountResponse>("/api/accounts", { label, cookie }),
     accountAction: (id: string, action: AccountAction, body: object = {}) =>
       post<AccountResponse>(`/api/accounts/${encodeURIComponent(id)}/${action}`, body),
@@ -107,8 +123,8 @@ export function createApi(token: string, accountId = SERVICE_ACCOUNT) {
       `/api/acp/sessions/${encodeURIComponent(sessionId)}`, token, { method: "DELETE" }),
     cleanupAcpThreads: (all?: boolean) => post<AcpCleanupResponse>("/api/acp/cleanup", { all: Boolean(all) }),
     compatStatus: (signal?: AbortSignal) => get<CompatStatus>("/api/compat/status", signal),
-    deleteCompatSession: (key: string) => request<{ ok: boolean; removed: boolean; conversation_key: string }>(
-      `/api/compat/sessions/${encodeURIComponent(key)}`, token, { method: "DELETE" }),
+    deleteCompatSession: (key: string) => scoped<{ ok: boolean; removed: boolean; conversation_key: string }>(
+      `/api/compat/sessions/${encodeURIComponent(key)}`, { method: "DELETE" }),
     cleanupCompat: (all: boolean) => post<CompatCleanupResponse>("/api/compat/cleanup", { all }),
     syncTelegramCommands: () => request<TelegramSyncCommandsResponse>(
       "/api/channels/telegram/sync-commands", token, { method: "POST" }),

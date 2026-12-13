@@ -43,7 +43,7 @@ function Gateway({ gateway, channels, account, manage }: {
 }) {
   const cookie = cookieStatus(gateway);
   return (
-    <section className="gateway-panel" aria-labelledby="gateway-title">
+    <section className="gateway-panel dark-theme" aria-labelledby="gateway-title">
       <div className="gateway-head">
         <span className="gateway-icon"><Server size={20} aria-hidden="true" /></span>
         <div>
@@ -57,8 +57,8 @@ function Gateway({ gateway, channels, account, manage }: {
       </div>
       <div className="gateway-main">
         <dl className="gateway-data">
-          <div><dt>认证状态</dt><dd>{gateway.authenticated ? "已认证" : "未认证"}</dd></div>
-          <div><dt>Cookie</dt><dd>{cookie.label}</dd></div>
+          <div><dt>认证状态</dt><dd>{account?.expired ? "登录失效" : gateway.authenticated ? "已认证" : "未认证"}</dd></div>
+          <div><dt>Cookie</dt><dd>{account?.expired ? "需更新" : cookie.label}</dd></div>
           <div><dt>VM ID</dt><dd className="technical">{gateway.vm_id || "—"}</dd></div>
           <div><dt>账号</dt><dd className="technical">{gateway.identity || "—"}</dd></div>
         </dl>
@@ -71,7 +71,7 @@ function Gateway({ gateway, channels, account, manage }: {
         <strong>{remaining(account)}</strong>
       </button>}
       {!account?.quota && account?.quota_error && <button type="button" className="gateway-quota" onClick={manage}>
-        周额度读取失败 · 查看详情
+        周额度读取失败，查看详情
       </button>}
       <div className="gateway-foot">
         <span>上次检查</span>
@@ -87,8 +87,8 @@ function channelMode(channel: ImChannel, status: ChannelStatus | undefined) {
   const { protocol } = imPlatforms[channel];
   if (channel !== "qq" || !status?.enabled) return protocol;
   const mode = typeof status.extra.mode === "string" ? status.extra.mode : status.detail;
-  return /reverse|反向/i.test(mode) ? `${protocol} · 反向 WebSocket`
-    : /forward|正向/i.test(mode) ? `${protocol} · 正向 WebSocket` : protocol;
+  return /reverse|反向/i.test(mode) ? `${protocol}（反向 WebSocket）`
+    : /forward|正向/i.test(mode) ? `${protocol}（正向 WebSocket）` : protocol;
 }
 
 function readableDetail(detail: string) {
@@ -126,7 +126,7 @@ function TelegramCommandSync({ status, api, notify }: { status?: ChannelStatus; 
       const scopes = result.scopes?.length ? "同步范围：" + result.scopes.join("、") : "";
       notify({
         title: synced ? "已同步 Telegram 命令" : "同步命令失败",
-        description: [result.detail || (synced ? "" : "请稍后重试。"), scopes].filter(Boolean).join(" · "),
+        description: [result.detail || (synced ? "" : "请稍后重试。"), scopes].filter(Boolean).join("，"),
         status: synced ? "success" : "error",
       });
     } catch (error) {
