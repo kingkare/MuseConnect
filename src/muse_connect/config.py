@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     api_lock_timeout_sec: int = Field(default=120, alias="API_LOCK_TIMEOUT_SEC", ge=1, le=900)
     api_tool_validation: bool = Field(default=True, alias="API_TOOL_VALIDATION")
     api_tool_repair_retries: int = Field(default=1, alias="API_TOOL_REPAIR_RETRIES", ge=0, le=3)
+    api_tool_repeat_limit: int = Field(default=3, alias="API_TOOL_REPEAT_LIMIT", ge=0, le=20)
+    api_tool_nudge: bool = Field(default=True, alias="API_TOOL_NUDGE")
     api_rate_limit_per_min: int = Field(default=0, alias="API_RATE_LIMIT_PER_MIN", ge=0, le=6000)
     api_max_concurrency: int = Field(default=8, alias="API_MAX_CONCURRENCY", ge=1, le=64)
     api_retry_max: int = Field(default=2, alias="API_RETRY_MAX", ge=0, le=5)

@@ -179,6 +179,8 @@ def test_settings_view_matches_the_api_contract(settings: Settings) -> None:
             "lock_timeout_sec": 120,
             "tool_validation": True,
             "tool_repair_retries": 1,
+            "tool_repeat_limit": 3,
+            "tool_nudge": True,
             "rate_limit_per_min": 0,
             "max_concurrency": 8,
             "retry_max": 2,

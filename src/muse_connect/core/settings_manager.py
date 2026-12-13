@@ -118,6 +118,8 @@ _SECTION_FIELDS = {
         "lock_timeout_sec",
         "tool_validation",
         "tool_repair_retries",
+        "tool_repeat_limit",
+        "tool_nudge",
         "rate_limit_per_min",
         "max_concurrency",
         "retry_max",

@@ -4,6 +4,16 @@
 
 ---
 
+## [未发布]
+
+### 修复（Fixed）
+- **2API 工具调用不再静默降级（修复 #6）**：`tool_choice` 为 `required` 或指定工具时，上游只回计划或开场白、不产生调用的回复不再当作成功回合返回。服务先追加一次「直接调用工具」的追问（`API_TOOL_NUDGE`，默认开启），追问后仍无调用则返回 `502 tool_call_required`，不再让客户端误以为本轮已经执行完。`auto` 下明确的文本答案照常返回；但若回复只是计划式短句（「我先看看…」「Checking for note.txt…」），追问一次后仍无调用同样返回 `502 tool_call_required`，不再让客户端把「将要执行」当成「已经执行」。
+- **重复工具调用熔断（修复 #6）**：工具结果里出现同一工具、同一参数的连续重复时，第 2 次起在结果文本末尾追加 `[熔断]` 提示，要求换参数或说明阻塞点；新请求进入时若历史中相同调用连续次数已达 `API_TOOL_REPEAT_LIMIT`（默认 3），本轮直接返回 `409 tool_loop_detected`，避免继续消耗整轮等待复现同一个失败命令。判定不再要求工具结果带 `is_error`，OpenAI 与 Responses 协议的错误输出同样计入。
+
+### 变更（Changed）
+- 参数修正提示的首句改为「上轮回复不符合客户端工具协议」，与新增的追问路径区分。
+- 单个请求向上游发送的次数上界明确为 `1 + API_TOOL_REPAIR_RETRIES + 1`（默认 3 次）。
+
 ## [0.9.1] - 2026-12-13
 
 ### 修复（Fixed）
@@ -81,7 +91,7 @@
   - 新增管理员 IM 命令 `/yolo [on|off|status]`，并在控制台 **系统设置 → Muse 行为** 与 **人工审批（`/approvals`）** 页顶栏提供一键开关与状态标识。
 - **2API v2 能力全面增强**：
   - **文件上传通道**：新增 `/v1/files`（上传、列表、读取、删除，限 `.txt`/`.md`/`.json` UTF-8，流式检查单文件 2 MiB 与单 Key 20 MiB 配额，24 小时到期自动清理，按 API Key 隔离）；支持在三大对话协议中通过 `file_id` 内容块、`muse_files` 扩展字段或 `multipart/form-data`（支持 `store=true`）传入大段提示词、上下文与工具定义，日志与动态严格脱敏仅记 `file_id` 与摘要。
-  - **工具调用补全与 Schema 校验**：支持 `tool_choice`、`parallel_tool_calls`（含 Anthropic `disable_parallel_tool_use`）、基于 `jsonschema`（Draft 7 / 2020-12，仅本地 `$ref`）的参数校验与自动修正重试（默认 1 次）、工具禁用降级提示，以及按规范分片的流式工具调用重组。
+  - **工具调用校验与参数修正**：支持 `tool_choice`、`parallel_tool_calls`（含 Anthropic `disable_parallel_tool_use`）、基于 `jsonschema`（Draft 7 / 2020-12，仅本地 `$ref`）的参数校验与自动修正重试（默认 1 次）、工具禁用降级提示，以及按规范分片的流式工具调用重组。
   - **逻辑会话复用 `conversation_id`**：新增请求/响应 `conversation_id` 与 `/v1/conversations` 管理接口，持久化于 SQLite KV；同会话并发串行加锁限时（超时 `409 conversation_busy`）；上游旁支失效自动重建一次并透传 `X-Muse-Rebuilt: 1` / `X-Muse-Context-Lost: 1`。
   - **稳定性与控制台升级**：新增按 Key 滑动窗口限速（`API_RATE_LIMIT_PER_MIN`）、全局最大并发（`API_MAX_CONCURRENCY`）、发送前瞬时故障有界指数退避重试（`API_RETRY_MAX`）与 `muse_action`（`retry` / `new_session` / `manual`）错误分级；控制台「系统设置 → API 兼容」与「API 接入」页全面同步新配置项、统计与示例片段，并补充 `docs/2api-design.md`。
 

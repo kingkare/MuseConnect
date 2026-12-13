@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from uuid import uuid4
 
@@ -30,8 +31,32 @@ _TOOL_TRUNCATED = "\n[工具输出已截断]"
 _RESULT_LIMIT = 12_000
 _NO_TOOLS = "本轮没有可用的客户端工具；请直接用文本回复。"
 _TOOL_END = "</muse_tool>"
+TOOL_NUDGE = (
+    "上一轮你只输出了说明文字，没有产生任何工具调用。本轮请不要复述计划或开场白："
+    '如果完成任务需要调用工具，立即输出 <muse_tool name="NAME">JSON_OBJECT</muse_tool>；'
+    "只有确实无需任何工具时才用文本回答。"
+)
+_REPEAT_HINT = (
+    "\n[熔断] 同一调用（相同工具、相同参数）已连续出现 {count} 次。"
+    "原样重复不会带来新信息：请换参数、换命令，或直接用文本说明阻塞点。"
+)
 _EXTENSIONS = {"image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp"}
+_PLAN_ONLY = re.compile(
+    r"(?:\bI(?:'ll| will| am going to)\b|\bI'm going to\b|\bLet me\b"
+    r"|\b(?:Checking|Creating|Updating|Writing|Reading|Running|Searching"
+    r"|Looking|Loading|Applying|Verifying|Inspecting)\b"
+    r"|我先|我来|我这就|让我|接下来|现在开始|将要|即将)"
+)
+_PLAN_LIMIT = 1200
 _LOG = logging.getLogger(__name__)
+
+
+def looks_like_plan(text: str) -> bool:
+    """Whether a reply with no tool call reads as an announcement instead of an answer."""
+    body = text.strip()
+    if not body or len(body) > _PLAN_LIMIT or "```" in body:
+        return False
+    return _PLAN_ONLY.search(body) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +72,25 @@ class ToolPolicy:
         choice = self.request.tool_choice.name
         return {tool.name for tool in self.request.tools if not choice or tool.name == choice}
 
+    @property
+    def action_expected(self) -> bool:
+        """Whether the client sent tools and no tool has run yet in this task."""
+        if not self.names:
+            return False
+        return not any(
+            isinstance(part, CompatToolResult)
+            for message in self.request.messages
+            for part in message.parts
+        )
+
+    @property
+    def requires_call(self) -> bool:
+        """Whether tool_choice demands a call that the reply must contain."""
+        if not self.names:
+            return False
+        choice = self.request.tool_choice
+        return bool(choice.name) or choice.mode == "required"
+
     def preamble(self) -> str:
         names = self.names
         if not names:
@@ -60,6 +104,11 @@ class ToolPolicy:
             lines.append(f"本轮必须调用 {self.request.tool_choice.name}。")
         elif self.request.tool_choice.mode == "required":
             lines.append("本轮必须调用至少一个工具。")
+        else:
+            lines.append(
+                "需要动手时必须直接调用工具，不要只回复计划、开场白或将要做什么；"
+                "工具尚未执行前，不要声称已经创建、修改或运行了任何东西。"
+            )
         if not self.request.parallel_tool_calls:
             lines.append("本轮最多调用一个工具。")
         for tool in self.request.tools:
@@ -88,17 +137,45 @@ class PromptChunk:
         return None
 
 
-def _format_result(result: CompatToolResult, tool_names: dict[str, str]) -> str:
+def _call_streaks(messages: tuple[CompatMessage, ...]) -> dict[str, int]:
+    """Map each tool result to how many identical calls ran in a row before it."""
+    arguments: dict[str, tuple[str, str]] = {}
+    streaks: dict[str, int] = {}
+    previous: tuple[str, str] | None = None
+    count = 0
+    for message in messages:
+        for part in message.parts:
+            if isinstance(part, CompatCall):
+                arguments[part.id] = (part.name, part.arguments)
+                continue
+            if not isinstance(part, CompatToolResult):
+                continue
+            key = arguments.get(part.call_id) or (part.name, "")
+            count = count + 1 if key == previous else 1
+            previous = key
+            streaks[part.call_id] = count
+    return streaks
+
+
+def _format_result(
+    result: CompatToolResult, tool_names: dict[str, str], streak: int = 0
+) -> str:
     status = "ERROR" if result.is_error else "OK"
     name = result.name or tool_names.get(result.call_id, "tool")
     output = result.output or "（无输出）"
     if len(output) > _RESULT_LIMIT:
         output = output[: _RESULT_LIMIT - len(_TOOL_TRUNCATED)] + _TOOL_TRUNCATED
-    return f"[{status}] {name} ({result.call_id})\n{output}"
+    hint = _REPEAT_HINT.format(count=streak) if streak > 1 else ""
+    return f"[{status}] {name} ({result.call_id})\n{output}{hint}"
 
 
 def _render_message(
-    message: CompatMessage, tool_names: dict[str, str], image_count: int, *, essential: bool
+    message: CompatMessage,
+    tool_names: dict[str, str],
+    image_count: int,
+    *,
+    essential: bool,
+    streaks: dict[str, int] | None = None,
 ) -> tuple[list[PromptChunk], int]:
     chunks: list[PromptChunk] = []
     text: list[str] = []
@@ -117,7 +194,9 @@ def _render_message(
             text.append(part)
         elif isinstance(part, CompatToolResult):
             flush()
-            chunks.append(PromptChunk(_format_result(part, tool_names)))
+            chunks.append(
+                PromptChunk(_format_result(part, tool_names, (streaks or {}).get(part.call_id, 0)))
+            )
         elif isinstance(part, CompatCall):
             tool_names[part.id] = part.name
             text.append(f"[调用工具] {part.name} ({part.id})\n{part.arguments}")
@@ -145,10 +224,12 @@ class Transcript:
     policy: ToolPolicy
     system: list[PromptChunk] = field(init=False, default_factory=list)
     messages: list[list[PromptChunk]] = field(init=False, default_factory=list)
+    streaks: dict[str, int] = field(init=False, default_factory=dict)
     preamble: str = field(init=False)
 
     def __post_init__(self) -> None:
         self.preamble = self.policy.preamble()
+        self.streaks = _call_streaks(self.request.messages)
         if self.request.system:
             self.system.append(PromptChunk(f"system:\n{self.request.system}"))
         first = self.request.leading_system_count
@@ -167,7 +248,11 @@ class Transcript:
         image_count = 0
         for i, message in enumerate(self.request.messages):
             chunks, image_count = _render_message(
-                message, tool_names, image_count, essential=i == latest_user
+                message,
+                tool_names,
+                image_count,
+                essential=i == latest_user,
+                streaks=self.streaks,
             )
             self.messages.append(chunks)
             if i < first:
@@ -176,6 +261,11 @@ class Transcript:
     @property
     def tools_hash(self) -> str:
         return digest(self.preamble)
+
+    @property
+    def max_repeat(self) -> int:
+        """Longest chain of identical failing tool calls present in the history."""
+        return max(self.streaks.values(), default=0)
 
     def _full(self, *, reset_tools: bool = False) -> list[PromptChunk]:
         first = self.request.leading_system_count

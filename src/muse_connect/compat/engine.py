@@ -22,7 +22,14 @@ from fastapi import FastAPI
 from muse_connect.acp.transport import create_muse_thread
 from muse_connect.compat.audit import RequestAudit, redacted_log
 from muse_connect.compat.files import CompatFiles
-from muse_connect.compat.prompt import ToolPolicy, Transcript, assistant_history, parse_reply
+from muse_connect.compat.prompt import (
+    TOOL_NUDGE,
+    ToolPolicy,
+    Transcript,
+    assistant_history,
+    looks_like_plan,
+    parse_reply,
+)
 from muse_connect.compat.resilience import gateway_error, thread_rejected
 from muse_connect.compat.schema import (
     CompatError,
@@ -430,22 +437,59 @@ class CompatEngine:
         repairs: int,
         limit: int,
     ) -> CompatResult:
-        for attempt in range(repairs + 1):
+        attempts = repairs
+        expects_action = policy.action_expected
+        nudges = 1 if self.settings.api_tool_nudge and expects_action else 0
+        repaired = False
+        nudged = False
+        while True:
             try:
                 result = parse_reply(reply.text, policy, input_tokens)
-                if not attempt or result.calls:
+                if result.calls:
                     return result
-                raise InvalidToolReply(["上轮未返回修正后的工具调用。"])
-            except InvalidToolReply as exc:
-                if attempt == repairs:
+                if repaired:
+                    raise InvalidToolReply(["上轮未返回修正后的工具调用。"])
+                if nudges and (policy.requires_call or looks_like_plan(result.text)):
+                    nudges -= 1
+                    _LOG.info(
+                        "Muse 未返回工具调用，追问一次（tool_choice=%s）",
+                        policy.request.tool_choice.mode,
+                    )
+                    reply = await self._reply(TOOL_NUDGE[:limit], sid)
+                    nudged = True
+                    continue
+                if policy.requires_call and expects_action:
                     raise CompatError(
-                        "Muse 返回的工具参数未通过校验，请重试。",
+                        "Muse 未按要求调用工具，请重试或改用 tool_choice=auto。",
+                        502,
+                        "tool_call_required",
+                    )
+                if nudged:
+                    if looks_like_plan(result.text):
+                        _LOG.warning(
+                            "Muse 追问后仍只回复计划、未调用工具（tool_choice=%s）",
+                            policy.request.tool_choice.mode,
+                        )
+                        raise CompatError(
+                            "Muse 只回复了计划而没有调用工具；请重试，或改用会催促模型的客户端。",
+                            502,
+                            "tool_call_required",
+                        )
+                    _LOG.info(
+                        "Muse 追问后按文本回复返回（tool_choice=%s）",
+                        policy.request.tool_choice.mode,
+                    )
+                return result
+            except InvalidToolReply as exc:
+                if not attempts:
+                    raise CompatError(
+                        "Muse 未返回可用的工具调用，请重试。",
                         502,
                         "invalid_tool_arguments",
                     ) from None
-                repair = exc.repair_prompt()[:limit]
-            reply = await self._reply(repair, sid)
-        raise AssertionError("repair loop has no result")
+                attempts -= 1
+                repaired = True
+                reply = await self._reply(exc.repair_prompt()[:limit], sid)
 
     async def _send(
         self,
@@ -487,6 +531,15 @@ class CompatEngine:
             start = _incremental_start(request, target, previous)
             transcript = Transcript(request, policy)
             tools_hash = transcript.tools_hash
+            repeat_limit = self.settings.api_tool_repeat_limit
+            if repeat_limit and transcript.max_repeat >= repeat_limit:
+                raise CompatError(
+                    "同一工具调用（相同工具、相同参数）已连续出现 "
+                    f"{transcript.max_repeat} 次，本轮未发送以避免死循环；"
+                    "请换参数或检查客户端工具环境后新建会话重试。",
+                    409,
+                    "tool_loop_detected",
+                )
             if target.explicit and previous is not None and thin:
                 start = request.leading_system_count
                 if not system_sent and previous.system_hash:

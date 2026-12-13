@@ -92,7 +92,7 @@ class InvalidToolReply(Exception):
 
     def repair_prompt(self) -> str:
         return (
-            "上轮工具参数校验失败：\n"
+            "上轮回复不符合客户端工具协议：\n"
             + "\n".join(self.issues[:6])
             + '\n请按本轮工具清单重新输出完整的 <muse_tool name="NAME">JSON_OBJECT</muse_tool> 调用。'
         )

@@ -927,6 +927,8 @@ def test_api_settings_hot_reload_disable_rekey_reset_and_validate(runtime: Harne
         "lock_timeout_sec": 120,
         "tool_validation": True,
         "tool_repair_retries": 1,
+        "tool_repeat_limit": 3,
+        "tool_nudge": True,
         "rate_limit_per_min": 0,
         "max_concurrency": 8,
         "retry_max": 2,

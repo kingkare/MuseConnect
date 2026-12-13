@@ -90,6 +90,8 @@ Responses 支持文本、函数调用与函数结果。不传 `conversation_id` 
 | `muse-ephemeral` | 每次创建临时旁支，处理完即回收。 |
 | `muse` | `API_DEFAULT_MODE`，默认 `side`。其他模型名也使用它，含 `haiku` 的模型名使用临时旁支。 |
 
+对话请求里的模型名不做白名单校验：写错的名称会按 `API_DEFAULT_MODE` 处理，响应回显客户端发来的原名，控制台活动记录里显示为「自定义模型」。要确认一个名称是否受支持，用 `GET /v1/models/{id}`。
+
 `X-Muse-Mode: side|main|ephemeral` 可覆盖模型的模式。`X-Muse-Session` 可用现有 Muse 旁支建立映射，优先级高于模式选择；清理映射时保留此旁支。
 
 ## 用同一个 ID 继续对话
@@ -216,6 +218,16 @@ curl -fsS -i http://127.0.0.1:8080/v1/chat/completions \
 
 用 `tool_choice` 选择本轮策略：`auto` 允许工具或文本，`none` 停用工具，`required`（Anthropic 为 `any`）会提示 Muse 调用工具，指定名称时只解析该工具。Chat 和 Responses 设置 `parallel_tool_calls: false` 时最多返回一个调用；Anthropic 在 `tool_choice` 中设置 `disable_parallel_tool_use: true`。默认允许并行。
 
+Muse 以纯文本返回调用，服务再把它翻译成各协议的工具字段，原文形如：
+
+```text
+<muse_tool name="weather">{"city":"Tokyo"}</muse_tool>
+```
+
+标签须单独成行、放在 Markdown 代码块之外，标签内的 JSON 必须符合该工具的参数 Schema；标签外的文字作为同一回合的正文。
+
+`required` 和指定名称都只是随提示词发给 Muse 的请求，并非接口层面的强制约束：Muse 仍可能只回一句计划或开场白，不产生任何调用。服务会先追加一次「现在直接调用工具」的追问（`API_TOOL_NUDGE`，默认开启）：`required` 或指定名称下，追问后仍无调用返回 502 `tool_call_required`；`auto` 下，回复若只是「我先看看…」「Checking for note.txt…」这类计划式短句，追问后仍无调用同样返回 502 `tool_call_required`，而明确的文本答案照常以 `finish_reason: "stop"` 返回。因此启用追问和熔断时，单个请求最多向 Muse 发送 `1 + API_TOOL_REPAIR_RETRIES + 1` 次（默认 3 次）。
+
 Chat Completions 示例：
 
 ```json
@@ -233,6 +245,8 @@ Chat Completions 示例：
 Responses 在 `tools` 中将 `name` 和 `parameters` 放在 `type: "function"` 同一层，指定工具用 `{"type":"function","name":"weather"}`。Anthropic 使用 `{"name":"weather","input_schema":{…}}`，指定工具用 `{"type":"tool","name":"weather","disable_parallel_tool_use":true}`。
 
 收到调用时，用它的调用 ID 执行本地工具并回传结果：Chat 回传 `role: "tool"` 和 `tool_call_id`，Responses 回传 `function_call_output` 和 `call_id`，Anthropic 回传 `tool_result` 和 `tool_use_id`。流式客户端按调用位置拼接参数片段，拿到完整 JSON 后再执行。校验支持 Draft 2020-12（默认）与 Draft 7，仅解析本地引用。错误参数先在 Muse 内部尝试修正，失败时返回 `invalid_tool_arguments`。关闭工具功能时，普通请求走文本模式并收到 `X-Muse-Tools: disabled`；指定必调工具的请求返回 400。
+
+同一工具、同一参数的连续重复会消耗整轮等待却拿不到新信息，服务对它在两处设限。工具结果回传时，若该调用已是第 2 次连续出现，结果文本末尾会追加一行 `[熔断]` 提示，要求 Muse 换参数或直接说明阻塞点。新请求进入时，若历史里相同调用的连续次数已达到 `API_TOOL_REPEAT_LIMIT`（默认 3），本轮不再发送，直接返回 409 `tool_loop_detected`，客户端应换参数、修好本地工具环境，或新建会话。设为 0 关闭这两处判定。工具执行失败属于环境问题，服务无法代客户端解决；把错误文本写成可操作的内容（缺什么、怎么装）比让模型原样重试更有效。
 
 ## 遇到错误时的处理
 
@@ -261,10 +275,15 @@ OpenAI 接口在 `error` 内返回 `type`、`code`、`message` 和 `muse_action`
 | 出站代理受限、上游配置不兼容 | 502 | `api_error` / `muse_proxy_error`、`muse_configuration_error` | `manual` |
 | 工具定义无效、必调工具已禁用、会话模式冲突 | 400 | `invalid_request_error` / `invalid_tool_schema`、`tools_not_supported`、`conversation_mode_conflict` | `manual` |
 | 工具参数修正失败 | 502 | `api_error` / `invalid_tool_arguments` | `retry` |
+| 追问一次后仍只回计划、没有调用（`required`、指定工具，或 `auto` 下的计划式短句） | 502 | `api_error` / `tool_call_required` | `retry` |
+| 相同工具调用连续重复达到上限 | 409 | `invalid_request_error` / `tool_loop_detected` | `manual` |
 | 文件类型、不合规编码或 JSON | 400 | `invalid_request_error` / `unsupported_file_type`、`invalid_file_encoding`、`invalid_json_file` | `manual` |
 | 文件过大或超配额 | 413 | `invalid_request_error` / `file_too_large`、`file_quota_exceeded` | `manual` |
 | 文件或会话找不到、功能关闭 | 404 | `invalid_request_error` / `file_not_found`、`conversation_not_found`、`api_files_disabled`、`api_conversations_disabled` | `manual` |
+| 兼容接口整体关闭 | 404 | `not_found_error` / `api_disabled` | `manual` |
+| `GET /v1/models/{id}` 查询不存在的模型 | 404 | `not_found_error` / `model_not_found` | `manual` |
 | 对话请求引用已过期的文件 | 400 | `invalid_request_error` / `file_expired` | `manual` |
+| 最新用户消息本身超出提示词上限（与文件预算超限的 413 区分） | 400 | `invalid_request_error` / 无 | `manual` |
 
 HTTP 429 带以秒计的 `Retry-After`。服务只对发送前的瞬时故障（例如创建旁支或读取对话列表失败）做带抖动的退避重试。发送结果不确定时，客户端应先确认上轮是否已到达 Muse，再决定是否重发。遇上 `new_session` 时，可换一个 ID 并带上需要恢复的历史。
 
@@ -282,6 +301,10 @@ HTTP 429 带以秒计的 `Retry-After`。服务只对发送前的瞬时故障（
 
 | 环境变量 | `settings.api` 键 | 默认值 / 范围 | 调整建议 |
 | --- | --- | --- | --- |
+| `API_ENABLED` | `enabled` | `true` | 关闭后 `/v1` 全部返回 404 `api_disabled`。 |
+| `API_TOOLS_ENABLED` | `tools_enabled` | `true` | 关闭后普通请求降级为文本模式并带 `X-Muse-Tools: disabled`。 |
+| `API_MAX_PROMPT_CHARS` | `max_prompt_chars` | 200000；4000–2000000 字符 | 展开后的提示词上限，文件与工具定义一并计入。 |
+| `API_SIDE_IDLE_HOURS` | `side_idle_hours` | 72；0–8760 小时 | 0 表示映射永不过期。 |
 | `API_FILES_ENABLED` | `files_enabled` | `true` | 只需 JSON 文本时可关闭。 |
 | `API_FILE_MAX_BYTES` | `file_max_bytes` | 2097152；1024–33554432 字节 | 按常见单文件大小设置。 |
 | `API_FILE_TOTAL_BYTES` | `file_total_bytes` | 20971520；1024–536870912 字节/密钥 | 为并用的上下文和工具文件留空间。 |
@@ -290,6 +313,8 @@ HTTP 429 带以秒计的 `Retry-After`。服务只对发送前的瞬时故障（
 | `API_LOCK_TIMEOUT_SEC` | `lock_timeout_sec` | 120；1–900 秒 | 单会话通常有长回复时适当增加。 |
 | `API_TOOL_VALIDATION` | `tool_validation` | `true` | 保持开启，客户端只会收到通过校验的调用。 |
 | `API_TOOL_REPAIR_RETRIES` | `tool_repair_retries` | 1；0–3 次 | 设为 0 则校验失败直接返回错误，减少额外等待。 |
+| `API_TOOL_NUDGE` | `tool_nudge` | `true` | 必调工具下无调用时追问一次；关闭后直接返回 `tool_call_required`。 |
+| `API_TOOL_REPEAT_LIMIT` | `tool_repeat_limit` | 3；0–20 次 | 相同调用连续重复的拒绝阈值；0 关闭提示与拒绝。 |
 | `API_RATE_LIMIT_PER_MIN` | `rate_limit_per_min` | 0；0–6000 次/分钟/密钥 | 0 为关闭；共享入口按正常请求频率设置。 |
 | `API_MAX_CONCURRENCY` | `max_concurrency` | 8；1–64 回合 | 上游回复慢时先降低并发。 |
 | `API_RETRY_MAX` | `retry_max` | 2；0–5 次 | 设为 0 关闭自动重试，便于直接诊断失败。 |
