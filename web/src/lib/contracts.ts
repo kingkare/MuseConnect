@@ -64,7 +64,7 @@ export interface RoutingChange {
 }
 
 export interface LoginOptions {
-  mode: "chrome" | "edge" | "docker" | "mock" | "off";
+  mode: "chrome" | "edge" | "embedded" | "docker" | "mock" | "off";
   error: string;
 }
 

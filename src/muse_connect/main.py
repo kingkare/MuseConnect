@@ -228,6 +228,9 @@ class ChannelLifecycleManager:
 
 class _WebSocketLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        # WebSockets debug frames include single-use login grants and screen data.
+        if record.levelno <= logging.DEBUG and record.msg in ("< %s", "> %s"):
+            return False
         # Uvicorn logs WS handshakes through uvicorn.error, even with HTTP access logs off.
         if (
             '"WebSocket %s"' in str(record.msg)

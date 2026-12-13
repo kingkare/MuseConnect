@@ -14,3 +14,5 @@ The MuseConnect integrations add selection-only mode to AI Sidebar, attachment-o
 The mobile drawers use [shadcn/ui Sheet](https://ui.shadcn.com/docs/components/sheet), with the local `cn` alias and a localized close label. beUI, shadcn/ui and Manrope license notices are served from [public/licenses/](./public/licenses/).
 
 The light and dark semantic tokens use [Radix Colors](https://www.radix-ui.com/colors). Its [MIT license](./public/licenses/radix-colors.txt) ships with the console.
+
+The embedded Compose login window loads [noVNC 1.7.0](https://github.com/novnc/noVNC/tree/v1.7.0) on demand. Its unmodified source is available at the linked tag under MPL 2.0. See [license notices](./public/licenses/novnc.txt).

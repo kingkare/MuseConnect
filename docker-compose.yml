@@ -2,7 +2,12 @@ services:
   muse-connect:
     build: .
     env_file: .env
+    networks: [default, login]
+    depends_on:
+      muse-browser:
+        condition: service_started
     environment:
+      MUSE_BROWSER_LOGIN: embedded
       MUSE_CONNECT_HOST: "0.0.0.0"
       MUSE_CONNECT_PORT: "8080"
       MUSE_CONNECT_DATA_DIR: /app/data
@@ -80,3 +85,23 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+
+  # No host ports, host files, application secrets or shared browser profile.
+  # Only the web console can attach to the temporary sign-in window.
+  muse-browser:
+    image: selenium/standalone-chromium:156.0-chromedriver-156.0-grid-4.55.0-20261212
+    shm_size: 2gb
+    networks: [login]
+    environment:
+      SE_START_NO_VNC: "false"
+      SE_VNC_NO_PASSWORD: "true"
+      SE_SCREEN_WIDTH: "1024"
+      SE_SCREEN_HEIGHT: "768"
+      SE_NODE_MAX_SESSIONS: "1"
+      SE_NODE_SESSION_TIMEOUT: "320"
+      SE_SESSION_REQUEST_TIMEOUT: "20"
+      SE_ENABLE_TRACING: "false"
+    restart: unless-stopped
+
+networks:
+  login: {}

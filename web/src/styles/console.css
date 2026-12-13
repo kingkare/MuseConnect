@@ -351,8 +351,19 @@
 .browser-login[data-error="true"] .icon-tile { background: var(--warning-tint); color: var(--warning); }
 .browser-login strong { display: block; font-size: 14px; overflow-wrap: anywhere; }
 .browser-login small, .browser-login time { font: 12px/1.6 var(--font-mono); color: var(--muted-foreground); overflow-wrap: anywhere; }
+.browser-login time { flex: none; white-space: nowrap; }
 .account-form .browser-login p { margin-top: 4px; font-size: 14px; }
 .browser-login a { display: inline-flex; align-items: center; gap: 4px; color: var(--primary); font-weight: 700; margin-top: 10px; }
+.panel.account-dialog:has(.login-screen) {
+  width: min(1056px, calc(100vw - 24px), max(485px, calc((100dvh - 252px) * 4 / 3 + 32px)));
+  padding: 14px;
+}
+.account-form:has(.login-screen) { gap: 10px; }
+.account-form:has(.login-screen) :is(.profile-label, #profile-desc, .browser-login .icon-tile) { display: none; }
+.account-form:has(.login-screen) .browser-login { display: flex; align-items: center; justify-content: space-between; padding: 0; background: none; border: 0; }
+.login-screen { position: relative; overflow: hidden; border-radius: var(--radius-xl); border: 0.5px solid var(--border); background: var(--sage-3); }
+.login-screen-view { width: 100%; aspect-ratio: 4 / 3; max-height: max(230px, calc(100dvh - 252px)); }
+.login-screen-status { position: absolute; inset: 0; display: flex; justify-content: center; align-items: center; gap: 10px; font-size: 14px; background: var(--muted); }
 @media (max-width: 440px) {
   .account-form .browser-login { gap: 8px; padding: 12px; }
   .account-form .login-methods [role="tab"] { padding-inline: 6px; font-size: 14px; }

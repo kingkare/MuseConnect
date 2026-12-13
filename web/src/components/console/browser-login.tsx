@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, CircleCheck, ExternalLink, LoaderCircle, Monitor, RefreshCw, TriangleAlert } from "lucide-react";
+import { ArrowUpRight, CircleCheck, LoaderCircle, LogIn, Monitor, RefreshCw, TriangleAlert } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { Button } from "@/components/motion/button/base";
 import { errorText, type AccountResponse, type ConsoleApi } from "@/lib/api";
 import type { LoginOptions, LoginProgress } from "@/lib/contracts";
+import { LoginScreen } from "./login-screen";
 
-export function BrowserLogin({ api, target, options, label, saving, setSaving, onSaved }: {
+export function BrowserLogin({ api, target, options, label, saving, setSaving, onSaved, launch, renewing }: {
   api: ConsoleApi; target: string | null; options: LoginOptions; label: string;
+  launch: boolean; renewing: boolean;
   saving: boolean; setSaving: (value: boolean) => void; onSaved: (result: AccountResponse) => void;
 }) {
   const [state, setState] = useState<LoginProgress>();
@@ -19,7 +21,10 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
   const pending = phase === "opening" || phase === "waiting" || phase === "checking";
   const ready = state?.phase === "ready";
   const mock = options.mode === "mock";
-  const desktop = options.mode === "docker";
+  const embedded = options.mode === "embedded";
+  const legacy = options.mode === "docker";
+  const unavailable = options.mode === "off";
+  const autoLaunch = useRef(launch && !mock && !unavailable);
 
   function release() {
     const id = ticket.current;
@@ -29,8 +34,14 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
 
   useEffect(() => {
     live.current = true;
+    // Only a direct login or renewal click opens a window. Adding an account
+    // lets the user set a label and choose the sign-in method first.
+    const timer = window.setTimeout(() => {
+      if (autoLaunch.current) void proceed();
+    }, 0);
     window.addEventListener("pagehide", release);
     return () => {
+      window.clearTimeout(timer);
       live.current = false;
       window.removeEventListener("pagehide", release);
       release();
@@ -47,7 +58,7 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
       } catch (failure) {
         if (!cancelled) fail(failure);
       }
-    }, phase === "waiting" ? 1800 : 500);
+    }, phase === "waiting" ? 950 : 450);
     return () => { cancelled = true; clearTimeout(timer); };
   }, [api, state, busy, saving]);
 
@@ -76,6 +87,7 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
 
   async function proceed() {
     if (busy || saving) return;
+    autoLaunch.current = false;
     setBusy(true);
     setError("");
     try {
@@ -84,7 +96,7 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
         const result = await api.confirmBrowserLogin(ticket.current, label.trim());
         ticket.current = "";
         if (live.current) onSaved(result);
-      } else if (phase === "waiting") {
+      } else if (mock && phase === "waiting") {
         const result = await api.verifyBrowserLogin(ticket.current);
         if (live.current && ticket.current) setState(result);
       } else {
@@ -100,25 +112,26 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
     }
   }
 
-  const failure = error || state?.error;
+  const failure = error || state?.error || options.error;
   const title = ready ? state.identity || state.vm_id
     : phase === "opening" ? "正在打开登录窗口"
-    : phase === "waiting" ? (mock ? "等待模拟登录" : "等待 Muse 登录")
+    : phase === "waiting" ? (mock ? "等待模拟登录" : embedded ? "下方是服务器上的临时浏览器" : "等待 Muse 登录")
     : phase === "checking" ? "正在核对登录身份"
+    : unavailable ? "暂时无法网页登录"
     : failure ? "登录未完成"
-    : options.mode === "off" ? "当前可使用手动导入"
-    : mock ? "模拟浏览器登录" : "在独立窗口登录 Muse";
-  const detail = failure || options.error || (ready ? (target ? "请核对身份，确认后更新登录。" : "请确认这是你要绑定的账号。")
-    : phase === "waiting" ? (mock ? "" : "在 Muse 官网完成登录，再回到这里核对账号。")
+    : mock ? "模拟浏览器登录" : embedded ? "在本页打开 muse.ai" : legacy ? "独立登录桌面" : "在新窗口打开 muse.ai";
+  const detail = failure || (ready ? (renewing ? "确认后更新此账号的登录。" : "请核对要绑定的账号。")
+    : phase === "waiting" ? (mock || embedded ? "" : "在新窗口完成登录后，这里会自动显示账号。")
     : pending ? "" : mock ? "使用模拟账号体验绑定流程。"
-    : desktop ? "在登录桌面访问 muse.ai，确认后将登录凭证保存到此服务。"
-    : "在本机登录 muse.ai，确认后将登录凭证保存到此服务。");
+    : embedded ? "登录使用此服务器上的独立浏览器。确认后保存账号。"
+    : legacy ? "在独立登录桌面完成登录后，自动识别账号。"
+    : "登录后自动识别账号，确认后保存。");
   const working = busy || phase === "checking" || phase === "opening";
   const Icon = working ? LoaderCircle : ready ? CircleCheck : failure ? TriangleAlert : Monitor;
-  const action = saving ? "正在保存…" : ready ? target ? "确认更新" : "确认绑定"
-    : phase === "waiting" ? mock ? "模拟登录" : "我已登录，核对账号"
+  const action = saving ? "正在保存…" : ready ? renewing ? "确认更新" : "确认绑定"
+    : phase === "waiting" ? "模拟登录"
     : phase === "checking" ? "验证中…" : phase === "opening" || busy ? "启动中…"
-    : failure ? "重新登录" : mock ? "开始模拟" : "打开登录窗口";
+    : failure ? "重新登录" : mock ? "开始模拟" : "登录 Muse";
   return <>
     <div className="browser-login" data-error={!!failure} role="status">
       <span className="icon-tile"><Icon size={20} className={working ? "motion-safe:animate-spin" : ""} /></span>
@@ -126,17 +139,18 @@ export function BrowserLogin({ api, target, options, label, saving, setSaving, o
         <strong>{title}</strong>
         {ready && state.identity && state.vm_id && <small title={state.vm_id}>ID：{state.vm_id.length > 16 ? "…" + state.vm_id.slice(-8) : state.vm_id}</small>}
         {detail && <p>{detail}</p>}
-        {desktop && phase === "waiting" && <a href="http://127.0.0.1:7900/?autoconnect=1&resize=scale" target="_blank" rel="noreferrer">
+        {legacy && phase === "waiting" && <a href="http://127.0.0.1:7900/?autoconnect=1&resize=scale" target="_blank" rel="noreferrer">
           打开登录桌面 <ArrowUpRight size={15} />
         </a>}
       </div>
       {(pending || ready) && seconds > 0 && <time aria-label="剩余时间">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</time>}
     </div>
+    {embedded && phase === "waiting" && <LoginScreen api={api} ticket={ticket.current} />}
     <div className="proxy-dialog-actions">
       <Dialog.Close asChild><Button variant="outline" disabled={saving}>取消</Button></Dialog.Close>
-      {options.mode !== "off" && <Button className="login-next" onClick={() => void proceed()} disabled={working || saving}>
+      {!unavailable && (phase !== "waiting" || mock) && <Button className="login-next" onClick={() => void proceed()} disabled={working || saving}>
         {working ? <LoaderCircle size={16} className="motion-safe:animate-spin" /> :
-          ready || pending ? <CircleCheck size={16} /> : failure ? <RefreshCw size={16} /> : <ExternalLink size={16} />}
+          ready || pending ? <CircleCheck size={16} /> : failure ? <RefreshCw size={16} /> : <LogIn size={16} />}
         {action}
       </Button>}
     </div>

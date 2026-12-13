@@ -372,6 +372,7 @@ def create_app(
 
     api = APIRouter(prefix="/api", dependencies=[Depends(require_admin)])
     api.include_router(browser_logins.router())
+    app.websocket("/api/browser-login/screen")(browser_logins.screen)
 
     async def selected(request: Request) -> AsyncIterator[AppContext]:
         async with accounts.use(

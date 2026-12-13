@@ -5,7 +5,7 @@ import { defineConfig } from "vite";
 
 const backend = "http://127.0.0.1:8080";
 const proxy = {
-  "/api": { target: backend },
+  "/api": { target: backend, ws: true },
   "/healthz": { target: backend },
   "/onebot": { target: backend, ws: true },
 };

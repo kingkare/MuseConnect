@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, WebSocketDisconnect
 from fastapi.testclient import TestClient
 from muse_cli import gateway as sdk
 
 from muse_connect.main import build_runtime
-from muse_connect.web import browser_login
+from muse_connect.web import browser_login, login_display, login_window
 from muse_connect.web.login_window import LoginWindow, login_proxy
 from tests.test_accounts import HEADERS, select
 from tests.test_muse import Wire
@@ -23,8 +24,8 @@ LOCAL = "http://localhost"
 ADMIN = {**HEADERS, "Origin": LOCAL}
 
 
-def start(client, target=None):
-    reply = client.post(ROOT + "/start", json={"target": target})
+def start(client, target=None, *, automatic=False):
+    reply = client.post(ROOT + "/start", json={"target": target, "automatic": automatic})
     assert reply.status_code == 200, reply.text
     assert reply.headers["cache-control"] == "no-store"
     return {"X-Muse-Login": reply.json()["ticket"]}
@@ -105,7 +106,7 @@ class FakeWindow:
     blocked = None
 
     def __init__(self, mode, proxy):
-        assert mode == "chrome"
+        self.mode = mode
 
     def open(self):
         type(self).opened += 1
@@ -125,7 +126,7 @@ class FakeWindow:
 
 
 @pytest.fixture
-def browser(tmp_path, monkeypatch):
+def browser(tmp_path, monkeypatch, request):
     cfg = isolated_settings(
         tmp_path, ADMIN_TOKEN="local-test", MUSE_CONNECT_MOCK=False, MUSE_WATCH_INTERVAL_SEC=60
     )
@@ -149,7 +150,16 @@ def browser(tmp_path, monkeypatch):
     class Driver(FakeWindow):
         pass
 
-    monkeypatch.setenv("MUSE_BROWSER_LOGIN", "chrome")
+    mode = getattr(request, "param", "chrome")
+    if mode == "auto":
+        monkeypatch.delenv("MUSE_BROWSER_LOGIN", raising=False)
+        monkeypatch.setattr(login_window, "sys", Mock(platform="win32"))
+        monkeypatch.setenv("PROGRAMFILES", str(tmp_path))
+        (tmp_path / "Google/Chrome/Application").mkdir(parents=True)
+        (tmp_path / "Google/Chrome/Application/chrome.exe").touch()
+    else:
+        monkeypatch.setenv("MUSE_BROWSER_LOGIN", mode)
+    monkeypatch.setattr(browser_login, "CHECK_INTERVAL", 0.02)
     monkeypatch.setattr(browser_login, "LoginWindow", Driver)
     monkeypatch.setattr(browser_login, "find_spec", lambda _: True)
     app = build_runtime(cfg)
@@ -194,6 +204,120 @@ def test_isolated_browser_cancel_invalid_login_and_cross_identity_do_not_overwri
     for url in ("/api/accounts", "/api/activities", "/api/activities/export"):
         reply = client.get(url)
         assert "private" not in reply.text and ticket["X-Muse-Login"] not in reply.text
+
+
+@pytest.mark.parametrize("browser", ["auto"], indirect=True)
+def test_default_desktop_detects_login_and_requires_confirmation(browser):
+    cfg, client, driver, _ = browser
+    assert client.get(ROOT).json() == {"mode": "chrome", "error": ""}
+    driver.login = None
+    ticket = start(client, "default", automatic=True)
+    wait_for(client, ticket, "waiting")
+    assert confirm(client, ticket).status_code == 409
+    driver.login = "hatch_sess=private-a"
+    assert wait_for(client, ticket, "ready")["vm_id"] == "vm-a"
+    assert driver.closed == 1 and not cfg.cookies_file.exists()
+    assert confirm(client, ticket).is_success
+    driver.login = "hatch_sess=private-b"
+    ticket = start(client, automatic=True)
+    assert wait_for(client, ticket, "ready")["vm_id"] == "vm-b"
+    assert len(client.get("/api/accounts").json()["accounts"]) == 1
+    saved = confirm(client, ticket).json()
+    assert saved["accounts"][1]["vm_id"] == "vm-b"
+    ticket = start(client, saved["id"], automatic=True)
+    wait_for(client, ticket, "ready")
+    assert confirm(client, ticket).json()["id"] == saved["id"]
+    assert len(client.get("/api/accounts").json()["accounts"]) == 2
+
+
+@pytest.mark.parametrize("browser", ["embedded"], indirect=True)
+def test_embedded_screen_only_follows_its_login_and_closes_on_success(browser, monkeypatch):
+    cfg, client, driver, _ = browser
+    driver.login = None
+    path = ROOT + "/screen"
+    address = "ws://localhost" + path
+    calls = []
+
+    async def connect(host, port):
+        calls.append((host, port))
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"synthetic display")
+        writer = Mock()
+        writer.write.side_effect = reader.feed_data
+        writer.wait_closed = writer.drain = AsyncMock()
+        return reader, writer
+
+    monkeypatch.setattr(login_display, "open_connection", connect)
+    assert client.get(ROOT).json()["mode"] == "embedded"
+    assert client.get(ROOT, headers={"Host": "remote.example"}).json()["mode"] == "off"
+    assert client.get("https://remote.example" + ROOT).json()["mode"] == "embedded"
+    ticket = start(client, automatic=True)
+    wait_for(client, ticket, "waiting")
+    assert client.post(path).status_code == 404
+    assert client.post(path, headers={**ticket, "Authorization": "Bearer bad"}).status_code == 401
+    assert (
+        client.post(
+            "https://remote.example" + path, headers={**ticket, "Origin": "https://remote.example"}
+        ).status_code
+        == 404
+    )
+    response = client.post(path, headers=ticket)
+    assert response.headers["cache-control"] == "no-store"
+    grant = response.json()["grant"]
+    assert grant != ticket["X-Muse-Login"]
+    with (
+        pytest.raises(WebSocketDisconnect),
+        client.websocket_connect(address, headers={"Origin": "https://other.example"}),
+    ):
+        pytest.fail("foreign viewer accepted")
+    with client.websocket_connect(address) as ws:
+        ws.send_text(ticket["X-Muse-Login"])
+        assert ws.receive()["code"] == 1008
+    assert not calls
+    with client.websocket_connect(address) as ws:
+        ws.send_text(grant)
+        assert ws.receive_bytes() == b"synthetic display"
+        assert client.post(path, headers=ticket).status_code == 409
+        with client.websocket_connect(address) as second:
+            second.send_text(grant)
+            assert second.receive()["code"] == 1008
+        ws.send_bytes(b"test")
+        assert ws.receive_bytes() == b"test"
+        driver.login = "hatch_sess=private-a"
+        wait_for(client, ticket, "ready")
+        assert ws.receive()["code"] == 1000
+    assert calls == [("muse-browser", 5900)]
+    assert client.post(path, headers=ticket).status_code == 409
+    assert client.post(ROOT + "/cancel", headers=ticket).is_success
+    assert not cfg.cookies_file.exists()
+    assert len(client.get("/api/accounts").json()["accounts"]) == 1
+
+
+def test_display_grant_expires_and_is_revoked_on_cancel(monkeypatch):
+    display = login_display.LoginDisplay()
+    now = 100
+    monkeypatch.setattr(login_display, "monotonic", lambda: now)
+    grant = display.issue()
+    now += 11
+    assert not display._claim(grant)
+    fresh = display.issue()
+    display.stop()
+    assert not display._claim(fresh)
+
+
+@pytest.mark.parametrize("browser", ["embedded"], indirect=True)
+def test_cancel_embedded_login_invalidates_viewer_and_pending_grant(browser):
+    cfg, client, driver, _ = browser
+    driver.login = None
+    ticket = start(client, "default", automatic=True)
+    wait_for(client, ticket, "waiting")
+    path = ROOT + "/screen"
+    assert client.post(path, headers=ticket).is_success
+    assert client.post(ROOT + "/cancel", headers=ticket).is_success
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("ws://localhost" + path):
+        pytest.fail("cancelled login is still accessible")
+    assert client.post(path, headers=ticket).status_code == 409
+    assert not cfg.cookies_file.exists()
 
 
 def test_missing_session_retry_and_timeout_clear_browser(browser, monkeypatch):
@@ -259,7 +383,9 @@ def test_proxy_only_and_credentialed_proxies_do_not_fall_back_to_direct(tmp_path
         assert "private" not in error.value.detail
 
 
-@pytest.mark.parametrize("mode,installed", [("", True), ("docker", True), ("chrome", False)])
+@pytest.mark.parametrize(
+    "mode,installed", [("off", True), ("docker", True), ("embedded", True), ("chrome", False)]
+)
 def test_unavailable_login_preserves_the_legacy_console(tmp_path, monkeypatch, mode, installed):
     cfg = isolated_settings(tmp_path, MUSE_CONNECT_MOCK=False, ADMIN_TOKEN="")
     monkeypatch.setenv("MUSE_BROWSER_LOGIN", mode)
@@ -270,6 +396,28 @@ def test_unavailable_login_preserves_the_legacy_console(tmp_path, monkeypatch, m
         assert client.get(ROOT).json()["mode"] == "off"
         assert client.post(ROOT + "/start", json={"target": None}).status_code == 503
         assert client.get("/api/accounts").status_code == 200
+
+
+def test_desktop_driver_setup_uses_same_http_proxy_as_login(monkeypatch):
+    from selenium import webdriver
+    from selenium.webdriver.common.selenium_manager import SeleniumManager
+
+    proxy = "http://127.0.0.1:8118"
+    paths = Mock(return_value={"browser_path": "browser", "driver_path": "driver"})
+    chrome = Mock()
+    monkeypatch.setattr(login_window.shutil, "which", lambda _: None)
+    monkeypatch.setattr(SeleniumManager, "binary_paths", paths)
+    monkeypatch.setattr(webdriver, "Chrome", chrome)
+    window = LoginWindow("chrome", proxy)
+    window.open()
+    args = paths.call_args.args[0]
+    assert args[args.index("--proxy") + 1] == proxy
+    assert f"--proxy-server={proxy}" in chrome.call_args.kwargs["options"].arguments
+    chrome.return_value.get.assert_called_once_with("https://muse.ai/")
+    window.close()
+    with pytest.raises(HTTPException):
+        LoginWindow("chrome", "socks5://127.0.0.1:1080").open()
+    paths.assert_called_once()
 
 
 def test_login_window_only_uses_dedicated_muse_site():

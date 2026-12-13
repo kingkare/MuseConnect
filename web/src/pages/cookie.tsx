@@ -90,7 +90,7 @@ function AccountDialog({ editor, close, save, api, onBound }: {
   const login = action === "login" || action === "add";
   const options = useResource(api.loginOptions, login);
   const [preferred, setPreferred] = useState<"browser" | "manual">();
-  const method = preferred ?? (options.data && options.data.mode !== "off" ? "browser" : "manual");
+  const method = preferred ?? "browser";
   const browser = login && method === "browser";
   const maskTextarea = CSS.supports("-webkit-text-security", "disc");
 
@@ -145,7 +145,7 @@ function AccountDialog({ editor, close, save, api, onBound }: {
             if (next !== method) { setPreferred(next); setError(""); setCookie(""); }
           }}>
             <TabsList aria-label="登录方式" className="login-methods">
-              <TabsTrigger value="browser" disabled={saving}><Monitor size={15} />浏览器登录</TabsTrigger>
+              <TabsTrigger value="browser" disabled={saving}><Monitor size={15} />网页登录</TabsTrigger>
               <TabsTrigger value="manual" disabled={saving}><KeyRound size={15} />手动导入</TabsTrigger>
             </TabsList>
           </Tabs>}
@@ -155,6 +155,7 @@ function AccountDialog({ editor, close, save, api, onBound }: {
               placeholder="可选，例如工作、个人" autoComplete="off" />
           </label>}
           {browser && options.data && <BrowserLogin api={api} options={options.data} label={label}
+            launch={action === "login" && !preferred} renewing={!!account?.cookie_present}
             target={account?.id ?? null} saving={saving} setSaving={setSaving} onSaved={(result) => {
               onBound(result);
               close();
@@ -232,7 +233,7 @@ export function CookiePage({ api, notify, accounts, mock, onUpdated, onRemoved, 
     if (action === "remove") onRemoved(result.id);
     if (action === "login" && result.id === api.accountId) onUpdated();
     if (action === "login" || action === "add") void accounts.quota(result.id, true);
-    const messages = { add: "已添加账号", login: "已更新登录", rename: "备注已保存", remove: "账号已移除" };
+    const messages = { add: "已添加账号", login: editor?.account?.cookie_present ? "已更新登录" : "已绑定账号", rename: "备注已保存", remove: "账号已移除" };
     notify({ title: messages[action], status: "success" });
   }
 

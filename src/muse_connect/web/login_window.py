@@ -1,11 +1,14 @@
-"""Optional, interactive Muse sign-in. Only a fresh application-owned browser is used."""
+"""Interactive Muse sign-in in a fresh, application-owned browser."""
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
+import sys
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -18,6 +21,30 @@ MUSE_SITE = "https://muse.ai/"
 _DOCKER_DRIVER = "http://muse-browser:4444"
 
 
+def browser_mode() -> str:
+    requested = os.getenv("MUSE_BROWSER_LOGIN", "").strip().lower() or "auto"
+    if requested != "auto":
+        return requested
+    if sys.platform == "win32":
+        for root in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            directory = os.getenv(root)
+            if directory and (Path(directory) / "Google/Chrome/Application/chrome.exe").is_file():
+                return "chrome"
+        return "edge"
+    if sys.platform == "darwin":
+        return (
+            "edge"
+            if not Path("/Applications/Google Chrome.app").exists()
+            and Path("/Applications/Microsoft Edge.app").exists()
+            else "chrome"
+        )
+    if not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+        return "headless"
+    return (
+        "edge" if shutil.which("microsoft-edge") and not shutil.which("google-chrome") else "chrome"
+    )
+
+
 def login_proxy(manager: ProxyManager) -> str | None:
     try:
         proxy = manager.resolve("muse", target_url=MUSE_SITE)
@@ -26,7 +53,7 @@ def login_proxy(manager: ProxyManager) -> str | None:
     if proxy:
         parts = urlsplit(proxy)
         if parts.username is not None or parts.password is not None:
-            raise HTTPException(409, "浏览器登录暂不支持带密码的代理，请使用手动导入。")
+            raise HTTPException(409, "请为 Muse 选择无需密码的代理，再重新登录。")
         proxy = proxy.replace("socks5h://", "socks5://", 1)
     return proxy
 
@@ -62,7 +89,8 @@ class LoginWindow:
             options.add_argument(f"--proxy-server={self.proxy}")
             options.add_argument("--proxy-bypass-list=<-loopback>")
             options.add_argument("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-        if self.mode == "docker":
+        if self.mode in ("docker", "embedded"):
+            options.add_argument("--start-maximized")
             # Keep driver control traffic on the private Compose network.
             config = ClientConfig(
                 remote_server_addr=_DOCKER_DRIVER,
@@ -76,18 +104,26 @@ class LoginWindow:
             edge = self.mode == "edge"
             path = shutil.which("msedgedriver" if edge else "chromedriver")
             if not path:
-                if self.proxy:
-                    raise HTTPException(503, "使用代理时请预先安装匹配的 WebDriver 并加入 PATH。")
                 from selenium.webdriver.common.selenium_manager import SeleniumManager
 
-                paths = SeleniumManager().binary_paths(
-                    [
-                        "--browser",
-                        "edge" if edge else "chrome",
-                        "--avoid-browser-download",
-                        "--avoid-stats",
-                    ]
-                )
+                args = [
+                    "--browser",
+                    "edge" if edge else "chrome",
+                    "--avoid-browser-download",
+                    "--avoid-stats",
+                    "--timeout",
+                    "35",
+                ]
+                if self.proxy:
+                    if urlsplit(self.proxy).scheme not in ("http", "https"):
+                        raise HTTPException(503, "使用 SOCKS 代理时请先将浏览器驱动加入 PATH。")
+                    args.extend(["--proxy", self.proxy])
+                try:
+                    paths = SeleniumManager().binary_paths(args)
+                except Exception:
+                    raise HTTPException(
+                        503, "获取浏览器驱动失败，请检查浏览器和网络后重试。"
+                    ) from None
                 path = paths["driver_path"]
                 if not path or not paths["browser_path"]:
                     raise HTTPException(503, "未找到匹配的浏览器，请检查安装后重试。")
@@ -102,8 +138,7 @@ class LoginWindow:
         return bool(self.driver.window_handles)
 
     def authorize(self) -> str | None:
-        # Called only on the owner's explicit verification action. The isolated
-        # session stays server-side and goes straight to the existing SDK login.
+        # Only the new sign-in session requested by the administrator is eligible.
         url = urlsplit(self.driver.current_url)
         if url.scheme != "https" or url.netloc != "muse.ai":
             return None

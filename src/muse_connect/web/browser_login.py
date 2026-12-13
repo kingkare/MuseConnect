@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import secrets
 from dataclasses import dataclass, field
 from importlib.util import find_spec
@@ -11,13 +10,16 @@ from math import ceil
 from time import monotonic
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Request, Response, WebSocket
+from starlette.requests import HTTPConnection
 
 from muse_connect.muse.base import MuseAuthError, MuseError
 from muse_connect.web.accounts import PRIMARY, AccountManager, _label
-from muse_connect.web.login_window import LoginWindow, login_proxy
+from muse_connect.web.login_display import LoginDisplay
+from muse_connect.web.login_window import LoginWindow, browser_mode, login_proxy
 
 LOGIN_SECONDS = 300
+CHECK_INTERVAL = 1.0
 _LOCAL = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -25,6 +27,9 @@ _LOCAL = {"localhost", "127.0.0.1", "::1"}
 class _Attempt:
     target: str | None
     profile_id: str
+    origin: str
+    automatic: bool
+    display: LoginDisplay = field(default_factory=LoginDisplay)
     ticket: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     deadline: float = field(default_factory=lambda: monotonic() + LOGIN_SECONDS)
     phase: str = "opening"
@@ -43,6 +48,7 @@ class _Attempt:
         self.phase = "failed" if message else "cancelled"
         self.error = message
         self.credential = ""
+        self.display.stop()
         self.wake.set()
 
     def view(self) -> dict:
@@ -55,26 +61,33 @@ class _Attempt:
 class BrowserLogins:
     def __init__(self, accounts: AccountManager):
         self.accounts = accounts
-        self.mode = "mock" if accounts.mock else os.getenv("MUSE_BROWSER_LOGIN", "")
+        self.mode = "mock" if accounts.mock else browser_mode()
         self.active: _Attempt | None = None
 
-    def unavailable(self, request: Request) -> str:
+    def unavailable(self, request: HTTPConnection) -> str:
         if self.accounts.mock:
             return ""
-        if self.mode not in ("chrome", "edge", "docker"):
-            return "Windows 用户可用项目中的 start-browser.cmd 启动；Docker 用户请启用浏览器组件。"
-        if request.url.hostname not in _LOCAL:
-            return "请在部署机器上通过 localhost 打开控制台，或使用手动导入。"
-        if self.mode == "docker":
+        if self.mode == "headless":
+            return "当前服务没有图形桌面，请使用包含登录窗口的标准 Compose 部署。"
+        if self.mode not in ("chrome", "edge", "docker", "embedded"):
+            return "该实例已关闭网页登录。"
+        local = request.url.hostname in _LOCAL
+        if self.mode in ("docker", "embedded"):
             if self.accounts.service.settings.admin_token in (
                 "",
                 "change-me-to-a-strong-random-token",
             ):
                 return "请先设置独立的管理员令牌并重启服务。"
-        elif not request.client or request.client.host not in _LOCAL:
-            return "请从本机访问浏览器登录。"
+            if not local and (self.mode == "docker" or request.url.scheme not in ("https", "wss")):
+                return (
+                    "请通过 HTTPS 访问控制台，或在本机通过 localhost 登录。"
+                    if self.mode == "embedded"
+                    else "请通过 localhost 访问独立登录桌面。"
+                )
+        elif not local or not request.client or request.client.host not in _LOCAL:
+            return "请在运行 MuseConnect 的电脑上打开本机控制台。"
         if not find_spec("selenium"):
-            return "请先安装浏览器登录组件。"
+            return "登录依赖缺失，请更新服务并重启。"
         return ""
 
     async def close(self) -> None:
@@ -84,7 +97,7 @@ class BrowserLogins:
                 await attempt.task
         self.active = None
 
-    async def start(self, target: str | None) -> dict:
+    async def start(self, target: str | None, origin: str, automatic: bool) -> dict:
         if target is not None:
             if not target:
                 raise HTTPException(400, "请选择要更新的账号。")
@@ -99,7 +112,9 @@ class BrowserLogins:
                 raise HTTPException(409, "登录正在保存。")
             if previous.task and not previous.task.done():
                 raise HTTPException(409, "上一个窗口正在关闭，请稍后再试。")
-        attempt = _Attempt(target, target or uuid4().hex)
+        attempt = _Attempt(
+            target, target or uuid4().hex, origin, automatic and not self.accounts.mock
+        )
         self.active = attempt
         attempt.task = asyncio.create_task(self._run(attempt, proxy), name="muse-browser-login")
         return {"ticket": attempt.ticket, **attempt.view()}
@@ -109,6 +124,7 @@ class BrowserLogins:
         ticket = request.headers.get("x-muse-login", "")
         if (
             not attempt
+            or attempt.origin != request.headers.get("origin")
             or not ticket.isascii()
             or not secrets.compare_digest(attempt.ticket, ticket)
         ):
@@ -117,6 +133,23 @@ class BrowserLogins:
             attempt.stop()
             raise HTTPException(410, "登录已超时，请重新开始。")
         return attempt
+
+    async def screen(self, socket: WebSocket) -> None:
+        attempt = self.active
+        scheme = "https" if socket.url.scheme == "wss" else "http"
+        origin = f"{scheme}://{socket.url.netloc}"
+        if (
+            self.mode != "embedded"
+            or self.unavailable(socket)
+            or socket.headers.get("origin") != origin
+            or not attempt
+            or attempt.origin != origin
+            or attempt.phase != "waiting"
+            or not attempt.remaining
+        ):
+            await socket.close(code=1008)
+            return
+        await attempt.display.connect(socket)
 
     async def _run(self, attempt: _Attempt, proxy: str | None) -> None:
         window = None if self.accounts.mock else LoginWindow(self.mode, proxy)
@@ -127,7 +160,8 @@ class BrowserLogins:
                 return
             attempt.phase = "waiting"
             while attempt.remaining and attempt.phase in ("waiting", "checking"):
-                if attempt.phase == "checking":
+                explicit = attempt.phase == "checking"
+                if explicit or attempt.automatic:
                     if window and login_proxy(self.accounts.proxy) != proxy:
                         raise HTTPException(409, "代理配置已变化，请重新登录。")
                     credential = (
@@ -135,12 +169,15 @@ class BrowserLogins:
                         if window
                         else "mock-" + attempt.profile_id
                     )
-                    if attempt.phase != "checking" or not attempt.remaining:
+                    if attempt.phase not in ("checking", "waiting") or not attempt.remaining:
                         return
-                    if not credential:
+                    if not credential and explicit:
                         attempt.phase = "waiting"
                         attempt.error = "请在登录窗口完成登录，回到 Muse 后再核对。"
-                    else:
+                    if credential:
+                        attempt.phase = "checking"
+                        attempt.error = ""
+                        attempt.display.stop()
                         # Release the temporary login desktop before opening an SDK
                         # connection. A slow VM should not keep a signed-in window open.
                         if window:
@@ -155,14 +192,21 @@ class BrowserLogins:
                             return
                         attempt.identity, attempt.vm_id = status.identity, status.vm_id
                         attempt.credential = credential
+                        del credential
                         attempt.wake.clear()
                         attempt.phase = "ready"
                         break
                 try:
-                    await asyncio.wait_for(attempt.wake.wait(), min(attempt.remaining, 2))
+                    interval = CHECK_INTERVAL if attempt.automatic else 2
+                    async with asyncio.timeout(min(attempt.remaining, interval)):
+                        await attempt.wake.wait()
                     attempt.wake.clear()
                 except TimeoutError:
-                    if window and not await asyncio.to_thread(window.is_open):
+                    if (
+                        window
+                        and not attempt.automatic
+                        and not await asyncio.to_thread(window.is_open)
+                    ):
                         attempt.stop("登录窗口已关闭，请重新开始。")
                         return
         except HTTPException as exc:
@@ -173,8 +217,10 @@ class BrowserLogins:
             attempt.stop("暂时无法连接 Muse，请检查网络后重试。")
         except Exception:
             # Driver exceptions may contain login URLs, user data or transport details.
-            attempt.stop("登录窗口已关闭或启动失败，请检查浏览器组件后重试。")
+            if attempt.phase != "cancelled":
+                attempt.stop("登录窗口已关闭或暂时无法打开，请重试。")
         finally:
+            attempt.display.stop()
             if window:
                 await asyncio.to_thread(window.close)
         if attempt.phase == "ready":
@@ -232,15 +278,23 @@ class BrowserLogins:
                 raise HTTPException(503, reason)
             if action == "start":
                 try:
-                    target = (await request.json())["target"]
+                    body = await request.json()
+                    target = body["target"]
+                    automatic = body.get("automatic", False)
                 except (ValueError, TypeError, KeyError):
                     raise HTTPException(400, "请选择登录目标。") from None
-                if target is not None and not isinstance(target, str):
+                if (target is not None and not isinstance(target, str)) or type(
+                    automatic
+                ) is not bool:
                     raise HTTPException(400, "请选择登录目标。")
-                return await self.start(target)
+                return await self.start(target, request.headers["origin"], automatic)
             attempt = self.lookup(request)
             if action == "status":
                 return attempt.view()
+            if action == "screen" and self.mode == "embedded":
+                if attempt.phase != "waiting":
+                    raise HTTPException(409, "当前登录窗口已关闭。")
+                return {"grant": attempt.display.issue()}
             if action == "verify":
                 if attempt.phase != "waiting":
                     raise HTTPException(409, "请等待登录窗口就绪。")

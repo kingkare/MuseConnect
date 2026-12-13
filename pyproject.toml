@@ -24,6 +24,7 @@ dependencies = [
   "pydantic-settings>=2.6.0",
   "python-multipart>=0.0.12",
   "edge-tts>=7.0.0",
+  "selenium==4.55.0",
 ]
 
 [dependency-groups]

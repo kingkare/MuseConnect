@@ -677,6 +677,14 @@ def test_runtime_wires_and_stops_services_with_fake_modules(
     assert not settings.db_path.exists()
 
 
+@pytest.mark.parametrize("direction", ["< %s", "> %s"])
+def test_uvicorn_debug_log_excludes_login_screen_frames(direction: str) -> None:
+    record = logging.LogRecord(
+        "uvicorn.error", logging.DEBUG, "example.py", 1, direction, ("private-frame",), None
+    )
+    assert not main._WebSocketLogFilter().filter(record)
+
+
 def test_uvicorn_websocket_handshakes_omit_query_credentials() -> None:
     record = logging.LogRecord(
         "uvicorn.error",

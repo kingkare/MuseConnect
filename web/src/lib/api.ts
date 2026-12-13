@@ -101,7 +101,8 @@ export function createApi(token: string, accountId = PRIMARY_ACCOUNT) {
     updateRouting: (body: RoutingChange) => put<AccountRouting>("/api/account-routing", body),
     loginOptions: (signal: AbortSignal) => get<LoginOptions>("/api/browser-login", signal),
     startBrowserLogin: (target: string | null) =>
-      post<LoginProgress & { ticket: string }>("/api/browser-login/start", { target }),
+      post<LoginProgress & { ticket: string }>("/api/browser-login/start", { target, automatic: true }),
+    loginScreen: (ticket: string) => browserLogin<{ grant: string }>("screen", ticket),
     loginProgress: (ticket: string) => browserLogin<LoginProgress>("status", ticket),
     verifyBrowserLogin: (ticket: string) => browserLogin<LoginProgress>("verify", ticket),
     confirmBrowserLogin: (ticket: string, label: string) =>

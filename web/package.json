@@ -11,6 +11,7 @@
   "dependencies": {
     "@floating-ui/dom": "^1.7.4",
     "@fontsource-variable/manrope": "^5.2.8",
+    "@novnc/novnc": "^1.7.0",
     "@radix-ui/colors": "^3.0.0",
     "clsx": "^2.1.1",
     "lucide-react": "^0.574.0",
@@ -26,6 +27,7 @@
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.18",
     "@types/node": "^22.19.0",
+    "@types/novnc__novnc": "^1.7.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.1.0",
