@@ -117,10 +117,11 @@ class MuseWatcher:
         while True:
             ceiling = max(60.0, self.poll_interval)
             delay = min(ceiling, self.poll_interval * 2**self._failures)
-            try:
-                await asyncio.wait_for(self._wake_event.wait(), timeout=delay)
-            except TimeoutError:
-                pass
+            # Keep the wait in this task: on Python 3.11 wait_for can swallow a
+            # simultaneous stop() when its child has just handled a wake().
+            with suppress(TimeoutError):
+                async with asyncio.timeout(delay):
+                    await self._wake_event.wait()
             self._wake_event.clear()
             await self.poll_once()
 

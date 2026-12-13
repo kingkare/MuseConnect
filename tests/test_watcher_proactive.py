@@ -350,6 +350,34 @@ async def test_wake_interrupts_auth_backoff(mock_muse, store, monkeypatch):
         await watcher.stop()
 
 
+async def test_stop_during_wake_does_not_leave_a_watcher_running(mock_muse, store, monkeypatch):
+    watcher = make_watcher(mock_muse, store, poll_interval=60)
+    waiting = asyncio.Event()
+    wait = watcher._wake_event.wait
+
+    async def observe_wait():
+        waiting.set()
+        return await wait()
+
+    monkeypatch.setattr(watcher._wake_event, "wait", observe_wait)
+    await watcher.start()
+    worker = watcher._task
+    async with asyncio.timeout(2):
+        await waiting.wait()
+    # The same settings update can wake the watcher and remove its last assignment.
+    watcher.wake()
+    stop = asyncio.create_task(watcher.stop())
+    try:
+        done, _ = await asyncio.wait({stop}, timeout=2)
+        assert stop in done, "stop lost the cancellation while waking up"
+        await stop
+        assert worker.done() and watcher._task is None
+    finally:
+        if not stop.done():
+            stop.cancel()
+            await asyncio.gather(stop, return_exceptions=True)
+
+
 async def test_poll_now_delta_excludes_forwarding_from_an_in_progress_poll(mock_muse, store):
     dispatch_started = asyncio.Event()
     release_dispatch = asyncio.Event()

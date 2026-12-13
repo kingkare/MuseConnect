@@ -1125,6 +1125,11 @@ async def test_interjection_reserves_the_quiet_window_before_preparing_items(
         await ready.wait()
         turn = gateway._turns[None]
         original_deadline = turn.deadline
+        # On Windows 3.11 both sends can fall in one 15.6 ms clock tick.
+        # Wait for measurable elapsed time before asserting a strict extension.
+        loop = asyncio.get_running_loop()
+        while loop.time() + turn.timeout <= original_deadline:
+            await asyncio.sleep(time.get_clock_info("monotonic").resolution)
         follow_up = tasks.create_task(gateway.interject("repeat"))
         await preparing.wait()
         assert original_deadline < turn.deadline <= turn.hard_deadline
