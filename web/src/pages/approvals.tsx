@@ -1,12 +1,12 @@
 import { useRef, useState } from "react";
-import { CircleCheck, RefreshCw, ShieldCheck, Zap } from "lucide-react";
+import { Activity, CircleCheck, RefreshCw, ShieldCheck, Zap } from "lucide-react";
 import { ApprovalCard, type ApprovalCardStatus } from "@/components/agents/approval-card";
 import { Button } from "@/components/motion/button/base";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { Badge, Busy, EmptyState, PageHeading, Trouble, type Notify } from "@/components/console/primitives";
-import { useResource, type Resource } from "@/hooks/use-resource";
+import type { Resource } from "@/hooks/use-resource";
 import { ApiError, errorText, SERVICE_ACCOUNT, type ConsoleApi } from "@/lib/api";
-import type { ApprovalChoice, ApprovalRequest } from "@/lib/contracts";
+import type { ActivityEvent, ApprovalChoice, ApprovalRequest } from "@/lib/contracts";
 import { stampLabel } from "@/lib/presentation";
 
 const statuses = {
@@ -29,10 +29,15 @@ function choiceLabel(choice: ApprovalChoice) {
   return choice.label;
 }
 
-export function ApprovalsPage({ approvals, api, notify, onDecided }: {
+export function ApprovalsPage({ approvals, api, notify, onDecided, yoloMode, events, readFailures, showLogs, onModeChange }: {
   approvals: Resource<ApprovalRequest[]>;
   api: ConsoleApi;
   notify: Notify;
+  yoloMode: boolean;
+  readFailures: number;
+  events: ActivityEvent[];
+  showLogs: () => void;
+  onModeChange: (enabled: boolean) => void;
   onDecided: (saved: ApprovalRequest) => void;
 }) {
   const [filter, setFilter] = useState<ApprovalFilter>("all");
@@ -40,8 +45,8 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
   const [togglingYolo, setTogglingYolo] = useState(false);
   const locked = useRef(new Set<string>());
   const service = api.accountId === SERVICE_ACCOUNT;
-  const settings = useResource(api.getSettings, service);
-  const yoloEnabled = settings.data?.muse.yolo_mode === true;
+  const yoloEnabled = service && yoloMode;
+  const automated = events.filter((event) => event.kind === "approval" && event.metadata?.code?.startsWith("YOLO_")).slice(0, 20);
   const entries = approvals.data ?? [];
   const pending = entries.filter(({ status }) => status === "pending").length;
   const shown = entries
@@ -76,18 +81,18 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
   }
 
   async function toggleYolo() {
-    if (togglingYolo || !settings.data) return;
+    if (togglingYolo) return;
     const next = !yoloEnabled;
     setTogglingYolo(true);
     try {
       const saved = await api.updateSettings({ muse: { yolo_mode: next } });
-      settings.update(() => saved.settings);
+      onModeChange(saved.settings.muse.yolo_mode);
       notify({
         title: next ? "YOLO 自动审批已开启" : "YOLO 自动审批已关闭",
-        description: next ? "Muse 的文件上传与操作审批将自动批准。" : "后续审批请求将恢复人工确认。",
+        description: next ? "服务账号的审批请求将全部自动放行。" : "后续审批请求将恢复人工确认。",
         status: "success",
       });
-      if (next) void approvals.refresh();
+      setFilter("all");
     } catch (error) {
       notify({ title: "切换 YOLO 模式失败", description: errorText(error), status: "error" });
     } finally {
@@ -97,17 +102,30 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
 
   return (
     <div className="page approvals-page">
-      <PageHeading title="人工审批">
-        {yoloEnabled && <Badge tone="warning">YOLO 自动审批中</Badge>}
+      <PageHeading title="审批管理">
+        {yoloEnabled && <Badge tone="warning">YOLO 已开启</Badge>}
         {service && <Button variant={yoloEnabled ? "primary" : "outline"} size="sm" className="action-button"
-          onClick={() => void toggleYolo()} disabled={!settings.data || togglingYolo} aria-pressed={yoloEnabled}>
+          onClick={() => void toggleYolo()} disabled={togglingYolo} aria-pressed={yoloEnabled}>
           <Zap size={15} aria-hidden="true" />{yoloEnabled ? "关闭 YOLO" : "开启 YOLO"}
         </Button>}
-        <Button variant="outline" size="sm" className="action-button" onClick={() => void approvals.refresh()} disabled={approvals.loading}>
+        {yoloEnabled ? <Button variant="outline" size="sm" className="action-button" onClick={showLogs}>
+          <Activity size={15} />查看日志
+        </Button> : <Button variant="outline" size="sm" className="action-button" onClick={() => void approvals.refresh()} disabled={approvals.loading}>
           <RefreshCw size={15} className={approvals.loading ? "motion-safe:animate-spin" : ""} />刷新
-        </Button>
+        </Button>}
       </PageHeading>
-      <Tabs value={filter} onValueChange={setFilter} variant="segment" className="view-tabs">
+      {yoloEnabled ? <>
+        {readFailures > 0 && <div className="approval-retrying" role="status">
+          <RefreshCw size={16} />审批服务暂未响应，YOLO 将自动重试。
+        </div>}
+        {automated.length ? <section className="panel auto-approvals">
+          <h2>最近自动审批</h2>
+          {automated.map((event) => <article key={event.id}>
+            <div><strong>{event.title}</strong>{event.detail && <p>{event.detail}</p>}</div>
+            <time dateTime={event.created_at}>{stampLabel(event.created_at)}</time>
+          </article>)}
+        </section> : !readFailures && <EmptyState icon={<ShieldCheck size={23} />} title="暂无自动审批记录" />}
+      </> : <Tabs value={filter} onValueChange={setFilter} variant="segment" className="view-tabs">
         <TabsList aria-label="审批状态" wrapperClassName="filter-tabs">
           {filters.map(({ id, name }) => <TabsTrigger value={id} key={id}>
             {name}{id === "pending" && approvals.data ? <span className="filter-count">{pending}</span> : null}
@@ -116,7 +134,7 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
         <TabsContent value={filter} className="tab-body">
           {!!approvals.error && <Trouble retry={() => void approvals.refresh()}>{errorText(approvals.error, "读取审批失败。")}</Trouble>}
           {!approvals.data && approvals.loading && <Busy>正在读取审批</Busy>}
-          {approvals.data && !shown.length && <EmptyState icon={filter === "done" ? <ShieldCheck size={23} /> : <CircleCheck size={23} />}
+          {!approvals.error && approvals.data && !shown.length && <EmptyState icon={filter === "done" ? <ShieldCheck size={23} /> : <CircleCheck size={23} />}
             title={filter === "done" ? "暂无已处理审批" : filter === "pending" ? "没有待处理审批" : "暂无审批请求"} />}
           <div className="approval-list">
             {shown.map((approval) => {
@@ -137,7 +155,7 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
                       <Button key={choice.id} size="sm" className="action-button"
                         variant={choice.style === "primary" ? "primary" : "outline"}
                         data-danger={choice.style === "danger" || undefined}
-                        disabled={busy} onClick={() => void decide(approval, choice)}>
+                        disabled={busy || !!approvals.error || togglingYolo} onClick={() => void decide(approval, choice)}>
                         {selected === choice.id ? "正在提交…" : choiceLabel(choice)}
                       </Button>
                     ))}
@@ -146,7 +164,7 @@ export function ApprovalsPage({ approvals, api, notify, onDecided }: {
             })}
           </div>
         </TabsContent>
-      </Tabs>
+      </Tabs>}
     </div>
   );
 }

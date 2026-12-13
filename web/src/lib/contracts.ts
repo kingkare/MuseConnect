@@ -465,7 +465,9 @@ export interface Status {
   push_targets: ImChannel[];
   proxy_configured: boolean;
   proxy?: ProxyStatusSummary;
-  pending_approvals_count: number;
+  pending_approvals_count: number | null;
+  yolo_mode?: boolean;
+  approval_read_failures?: number;
   active_bindings_count: number;
 }
 
@@ -645,4 +647,18 @@ export interface ActivityEvent {
   channel: string | null;
   session_id: SessionId;
   created_at: string;
+  metadata?: {
+    code?: string;
+    failure?: "timeout" | "connection" | "proxy";
+    duration_ms?: number;
+    status_code?: number;
+    failures?: number;
+    retry_sec?: number;
+    timeout_sec?: number;
+    yolo?: boolean;
+    yolo_mode?: boolean;
+    sent_count?: number;
+    failed_count?: number;
+    targets?: { channel: string; ok: boolean }[];
+  };
 }

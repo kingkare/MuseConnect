@@ -16,7 +16,7 @@ const navGroups = [
     { id: "overview", path: "/", title: "总览", icon: LayoutGrid },
     { id: "chat", path: "/chat", title: "对话台", icon: MessageSquare },
     { id: "info", path: "/info", title: "信息查询", icon: Compass },
-    { id: "approvals", path: "/approvals", title: "人工审批", icon: ShieldCheck },
+    { id: "approvals", path: "/approvals", title: "审批管理", icon: ShieldCheck },
     { id: "activity", path: "/activity", title: "实时日志", icon: Activity },
   ] },
   { id: "platforms", title: "平台与自动化", items: [

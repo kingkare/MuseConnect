@@ -43,7 +43,6 @@ function Console({
   const { toasts, showToast: notify, dismissToast, pause, resume } = useAnimatedToastStack({ limit: 4 });
   const api = useMemo(() => createApi(token, accountId), [token, accountId]);
   const status = useResource(api.status);
-  const approvals = useResource(api.approvals);
   const [updateRequest, setUpdateRequest] = useState({ force: false });
   const readUpdate = useCallback((signal: AbortSignal) => api.checkUpdate(updateRequest.force, signal), [api, updateRequest]);
   const updateCheck = useResource(readUpdate);
@@ -52,6 +51,8 @@ function Console({
   const onDirtyChange = useCallback((dirty: boolean) => { settingsDirty.current = dirty; }, []);
   const confirmLeave = useCallback(() => !settingsDirty.current || window.confirm("系统设置尚未保存，确定放弃修改并离开？"), []);
   const { page, go } = usePage(confirmLeave);
+  const yoloMode = status.data?.yolo_mode;
+  const approvals = useResource(api.approvals, page === "approvals" && !!status.data && !yoloMode);
   const accounts = useAccounts(api, notify, selectAccount, confirmLeave, page === "cookie" || page === "overview");
   const missingAccount = accountId !== SERVICE_ACCOUNT && !!accounts.data && !accounts.current;
   const refreshAccounts = accounts.refresh;
@@ -67,8 +68,7 @@ function Console({
   useEffect(() => {
     if (page === "chat") setChatVisited(true);
     if (page !== "chat" && page !== "info") setHistorySearch(undefined);
-    if (page === "approvals") void refreshApprovals();
-  }, [page, refreshApprovals]);
+  }, [page]);
 
   const gatewayAuthenticated = status.data?.gateway.authenticated;
   const previousAuth = useRef<boolean | undefined>(undefined);
@@ -99,16 +99,19 @@ function Console({
     return () => controller.abort();
   }, [status.error, healthInfo.auth_required, token, onExpired]);
 
+  // The SSE subscription stays mounted when the approvals page opens or closes.
+  const readPending = useRef(refreshApprovals);
+  readPending.current = refreshApprovals;
   const handleActivity = useCallback((event: ActivityEvent) => {
-    if (event.kind === "approval" || event.kind === "auth") void refreshApprovals();
+    if (event.kind === "approval" || event.kind === "auth") void readPending.current();
     if (event.kind === "auth") void refreshAccounts();
-    if (event.kind === "auth" || event.kind === "channel" || event.kind === "network") void refreshStatus();
-  }, [refreshAccounts, refreshApprovals, refreshStatus]);
+    if (["auth", "channel", "network", "approval"].includes(event.kind) || event.metadata?.yolo_mode !== undefined) void refreshStatus();
+  }, [refreshAccounts, refreshStatus]);
   const handleReconnect = useCallback(() => {
     void refreshStatus();
-    void refreshApprovals();
-  }, [refreshStatus, refreshApprovals]);
-  const live = useLiveActivity(api, handleActivity, handleReconnect);
+    void readPending.current();
+  }, [refreshStatus]);
+  const live = useLiveActivity(api, handleActivity, handleReconnect, page === "activity");
   // The gateway can return pending requests only. Keep the decisions confirmed
   // by this console visible when subsequent stream-triggered reads arrive.
   const visibleApprovals = useMemo(() => {
@@ -119,9 +122,9 @@ function Console({
     }
     return [...entries.values()];
   }, [decisions, approvals.data]);
-  const pending = visibleApprovals
+  const pending = yoloMode ? undefined : page === "approvals" && visibleApprovals && !approvals.error
     ? visibleApprovals.filter((approval) => approval.status === "pending").length
-    : status.data?.pending_approvals_count;
+    : status.data?.pending_approvals_count ?? undefined;
   const connectedChannels = status.data?.channels.filter(({ channel, enabled, connected }) =>
     isImChannel(channel) && enabled && connected).length;
 
@@ -161,12 +164,18 @@ function Console({
           }} />}
         {page === "about" && <AboutPage api={api} notify={notify} update={updateCheck}
           onCheck={() => setUpdateRequest({ force: true })} />}
-        {page === "approvals" && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}
+        {page === "approvals" && !status.data && (status.error
+          ? <Trouble retry={() => void refreshStatus()}>读取审批模式失败。</Trouble> : <Busy>正在读取审批模式</Busy>)}
+        {page === "approvals" && status.data && <ApprovalsPage approvals={{ ...approvals, data: visibleApprovals }} api={api} notify={notify}
+          yoloMode={!!yoloMode} events={live.events} readFailures={status.data.approval_read_failures ?? 0}
+          showLogs={() => go("activity")} onModeChange={(enabled) => {
+            status.update((current) => current && { ...current, yolo_mode: enabled });
+          }}
           onDecided={(saved) => {
             if (saved.status !== "pending") setDecisions((current) => new Map(current).set(saved.approval_id, saved));
             void refreshApprovals();
           }} />}
-        {page === "activity" && <ActivityPage live={live} />}
+        {page === "activity" && <ActivityPage live={live} api={api} notify={notify} />}
         {(chatVisited || page === "chat") && (
           <div className="chat-route" hidden={page !== "chat"}>
             <ChatPage api={api} live={live} active={page === "chat"} notify={notify} drafts={drafts}

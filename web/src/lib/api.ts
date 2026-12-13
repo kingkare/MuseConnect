@@ -9,6 +9,7 @@ import type {
 
 export const TOKEN_KEY = "muse_connect_admin_token";
 export const ACCOUNT_KEY = "muse_connect_profile";
+export const LOG_LIMIT = 1000;
 export const SERVICE_ACCOUNT = "default";
 export type AccountAction = "verify" | "quota" | "login" | "rename" | "remove";
 type AccountResponse = { id: string; accounts: MuseAccount[] };
@@ -144,8 +145,20 @@ export function createApi(token: string, accountId = SERVICE_ACCOUNT) {
     approvals: async (signal?: AbortSignal) => (await get<{ approvals: ApprovalRequest[] }>("/api/approvals", signal)).approvals,
     decide: (id: string, decision: string) =>
       post<{ approval: ApprovalRequest }>(`/api/approvals/${encodeURIComponent(id)}/decide`, { decision }),
-    activities: async (signal?: AbortSignal) =>
-      (await get<{ activities: ActivityEvent[] }>("/api/activities?limit=100", signal)).activities,
+    activities: async (signal?: AbortSignal, limit = 100) =>
+      (await get<{ activities: ActivityEvent[] }>(`/api/activities?limit=${limit}`, signal)).activities,
+    exportLogs: async (ids: number[], signal: AbortSignal) => {
+      const report = await scoped<{ count: number; exported_at: string }>(
+        "/api/activities/export", json("POST", { ids }, signal),
+      );
+      if (signal.aborted) return;
+      const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = `MuseConnect-${new Date(report.exported_at).toISOString().slice(0, 19).replace(/[-:]/g, "")}Z.json`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    },
     infoOverview: (signal?: AbortSignal) => get<InfoOverview>("/api/info/overview", signal),
     infoTasks: (signal?: AbortSignal) =>
       get<{ tasks: MuseTaskInfo[] }>("/api/info/tasks", signal).then((r) => r.tasks),
