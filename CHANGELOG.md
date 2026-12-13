@@ -4,6 +4,19 @@
 
 ---
 
+## [0.9.1] - 2026-12-13
+
+### 修复（Fixed）
+- **默认网页登录**：修复普通启动后只能手动导入的问题。在「账号管理」点「登录 Muse」，桌面版自动打开独立的 Chrome 或 Edge 窗口，默认 Docker Compose 直接在控制台内显示 Muse 官网登录页。
+- **自动识别账号**：完成官网验证后，控制台自动显示账号和 ID。确认绑定或更新后自动刷新额度。取消、超时或登录身份不符时保留原绑定。
+
+### 变更（Changed）
+- **页内登录窗口**：支持断线重连。窗口使用同源 WebSocket 和短时一次性授权，默认配置仅映射控制台端口。调试日志过滤登录窗口的数据帧。
+- **兼容旧版**：保留手动导入和独立登录桌面。桌面浏览器驱动下载沿用 Muse 的 HTTP 或 HTTPS 代理。
+
+### 升级说明
+备份 `.env` 和完整数据目录。桌面版更新依赖并重建前端；Docker 用户使用 v0.9.1 的默认配置执行 `docker compose up -d --build`。首次部署请替换 `ADMIN_TOKEN` 示例值。详见[升级指南](https://github.com/znc15/MuseConnect/blob/v0.9.1/README.md#升级已有实例)。
+
 ## [0.9.0] - 2026-12-13
 
 ### 新增功能（Added）
@@ -224,6 +237,7 @@
 ### 文档与开源许可（Docs & License）
 - 新增 MIT 开源许可（[LICENSE](./LICENSE)），精简重构 [README.md](./README.md) 并配备项目原生 SVG 视觉图与实机控制台截图。
 
+[0.9.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.1
 [0.9.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.9.0
 [0.5.1]: https://github.com/znc15/MuseConnect/releases/tag/v0.5.1
 [0.5.0]: https://github.com/znc15/MuseConnect/releases/tag/v0.5.0
